@@ -274,10 +274,14 @@ mod tests {
 
             // 图标内部应包含亮白脉搏段与翡翠信号色
             let has_white = data
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|p| p[3] > 200 && p[0] > 210 && p[1] > 210 && p[2] > 210);
             let has_emerald = data
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|p| p[3] > 200 && p[1] > 180 && p[2] > 150 && p[0] < 90);
             assert!(has_white, "missing white pulse stroke at {size}px");
             assert!(has_emerald, "missing emerald pulse accent at {size}px");

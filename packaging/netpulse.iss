@@ -38,8 +38,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "..\target\release\netpulse.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\target\release\WinDivert.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\target\release\WinDivert64.sys"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\vendor\windivert\WinDivert-2.2.2-A\x64\WinDivert.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\vendor\windivert\WinDivert-2.2.2-A\x64\WinDivert64.sys"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\vendor\windivert\WinDivert-2.2.2-A\LICENSE"; DestDir: "{app}"; DestName: "WinDivert-LICENSE.txt"; Flags: ignoreversion
 

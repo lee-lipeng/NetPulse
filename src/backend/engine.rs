@@ -477,7 +477,7 @@ pub fn run_drainer(shared: Arc<Shared>, handle: Arc<EngineHandle>) {
         {
             let mut buckets = shared.buckets.lock().unwrap();
             if paused {
-                for (_, bucket) in buckets.iter_mut() {
+                for bucket in buckets.values_mut() {
                     while let Some(qp) = bucket.queue.pop_front() {
                         to_send.push(qp.packet);
                     }

@@ -5,7 +5,6 @@ edition = "2024"
 description = "轻量原生 Windows 进程级实时网络监控、路由诊断、历史流量分析与单程序限速工具"
 license = "MIT"
 readme = "README.md"
-homepage = "https://github.com/lee-lipeng/NetPulse"
 repository = "https://github.com/lee-lipeng/NetPulse"
 keywords = ["windows", "network-monitor", "bandwidth", "windivert", "egui"]
 categories = ["network-programming", "gui"]

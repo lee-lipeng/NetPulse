@@ -448,7 +448,7 @@ fn query_pe_friendly_name(exe_path: &str) -> Option<String> {
         {
             let count = (trans_len as usize) / 4;
             let pairs = std::slice::from_raw_parts(trans_ptr as *const u16, count * 2);
-            for chunk in pairs.chunks_exact(2) {
+            for chunk in pairs.as_chunks::<2>().0 {
                 lang_pages.push((chunk[0], chunk[1]));
             }
         }
@@ -599,7 +599,7 @@ unsafe fn hicon_to_rgba(hicon: HICON) -> Option<AppIconRgba> {
             );
 
             // 若颜色位图全部 alpha == 0（旧版非 ARGB 图标），读取 mask 位图还原透明度
-            let has_alpha = pixels.chunks_exact(4).any(|px| px[3] != 0);
+            let has_alpha = pixels.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
             let mut mask_pixels = if !has_alpha && !mask_bmp.is_invalid() {
                 let mut m = vec![0u8; w * h * 4];
                 let mut mask_bmi = bmi;
@@ -623,7 +623,7 @@ unsafe fn hicon_to_rgba(hicon: HICON) -> Option<AppIconRgba> {
             }
 
             // BGRA -> RGBA
-            for (idx, px) in pixels.chunks_exact_mut(4).enumerate() {
+            for (idx, px) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 px.swap(0, 2);
                 if !has_alpha {
                     if let Some(ref m) = mask_pixels {

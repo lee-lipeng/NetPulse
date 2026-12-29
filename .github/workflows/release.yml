@@ -41,10 +41,11 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Run Clippy & Tests
-        run: |
-          cargo clippy --all-targets -- -D warnings
-          cargo test
+      - name: Run Clippy (deny warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test
 
       - name: Build release binary
         run: cargo build --release
@@ -55,7 +56,8 @@ jobs:
           $tag = "${{ steps.meta.outputs.tag }}"
           $stage = "dist/portable/NetPulse-$tag-win64"
           New-Item -ItemType Directory -Force -Path $stage, "dist" | Out-Null
-          Copy-Item target/release/netpulse.exe, target/release/WinDivert.dll, target/release/WinDivert64.sys, LICENSE, README.md $stage
+          Copy-Item target/release/netpulse.exe, LICENSE, README.md $stage
+          Copy-Item vendor/windivert/WinDivert-2.2.2-A/x64/WinDivert.dll, vendor/windivert/WinDivert-2.2.2-A/x64/WinDivert64.sys $stage
           Copy-Item vendor/windivert/WinDivert-2.2.2-A/LICENSE "$stage/WinDivert-LICENSE.txt"
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/NetPulse-$tag-win64-portable.zip" -Force
 

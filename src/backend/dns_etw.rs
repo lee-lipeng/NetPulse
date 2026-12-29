@@ -208,8 +208,10 @@ fn read_tdh_wstring(rec: &EVENT_RECORD, prop_name: &str) -> Option<String> {
         return None;
     }
     let u16s: Vec<u16> = buf
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
         .take_while(|&v| v != 0)
         .collect();
     if u16s.is_empty() {
