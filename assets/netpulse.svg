@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="np-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1B1B20"/>
+      <stop offset="100%" stop-color="#09090B"/>
+    </linearGradient>
+    <linearGradient id="np-rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.04"/>
+    </linearGradient>
+    <linearGradient id="np-line" x1="10" y1="32" x2="54" y2="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F4F4F5"/>
+      <stop offset="52%" stop-color="#F4F4F5"/>
+      <stop offset="78%" stop-color="#2DD4BF"/>
+      <stop offset="100%" stop-color="#2DD4BF"/>
+    </linearGradient>
+    <radialGradient id="np-glow" cx="68%" cy="46%" r="44%">
+      <stop offset="0%" stop-color="#2DD4BF" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#2DD4BF" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="14.5" fill="url(#np-bg)"/>
+  <rect x="2" y="2" width="60" height="60" rx="14.5" fill="url(#np-glow)"/>
+  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="13.75" stroke="url(#np-rim)" stroke-width="1.5"/>
+  <path d="M11.5 36.5 L19.5 36.5 L26.5 17.5 L35.5 46.5 L41.5 30.5 L46.5 30.5"
+        stroke="url(#np-line)" stroke-width="4.9" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="51.5" cy="30.5" r="3.4" fill="#2DD4BF"/>
+</svg>
