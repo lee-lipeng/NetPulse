@@ -4,16 +4,16 @@
 //! - 独立「出口与路由」列使用 5.5px 语义指示点 + 清晰文字呈现网卡与代理状态
 //! - 静默行操作淡化、悬停行或选中行清晰浮现，保持列表极致干净
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::process::Command as OsCommand;
 
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use egui_extras::{Column, TableBuilder};
 
-use crate::backend::app_meta::cached_file_signature;
+use crate::backend::app_meta::poll_file_signature;
 use crate::backend::sockets::{UNKNOWN_EXE, is_controllable};
-use crate::i18n::{tr, trf};
+use crate::i18n::{Lang, tr, trf};
 use crate::types::{
     AdapterKind, AppRule, ChildPidStats, ConnectionInfo, ProcessStats, QuotaAction,
     SignatureStatus, Snapshot, TcpConnState, TrafficRoute,
@@ -64,6 +64,27 @@ impl SortField {
 pub const DEFAULT_MONITOR_COL_WEIGHTS: [f32; 7] = [0.33, 0.16, 0.11, 0.10, 0.10, 0.09, 0.11];
 const MONITOR_COL_MINS: [f32; 7] = [180.0, 108.0, 80.0, 78.0, 76.0, 70.0, 118.0];
 
+#[derive(PartialEq, Eq)]
+struct MonitorCacheKey {
+    snapshot_gen: u64,
+    search: String,
+    filter: FilterMode,
+    adapter_filter: AdapterFilter,
+    sort_by: SortField,
+    sort_desc: bool,
+    group_by_app: bool,
+    show_unattributed: bool,
+    pinned_apps: Vec<String>,
+    lang_id: &'static str,
+}
+
+struct MonitorGroupCache {
+    key: MonitorCacheKey,
+    all_groups_count: usize,
+    pinned_visible_count: usize,
+    groups: Vec<DisplayGroup>,
+}
+
 pub struct MonitorViewState {
     pub search: String,
     pub filter: FilterMode,
@@ -77,6 +98,7 @@ pub struct MonitorViewState {
     pub selected_exe: Option<String>,
     pub connections_open: bool,
     pub col_weights: [f32; 7],
+    group_cache: Option<MonitorGroupCache>,
 }
 
 impl Default for MonitorViewState {
@@ -94,7 +116,14 @@ impl Default for MonitorViewState {
             selected_exe: None,
             connections_open: false,
             col_weights: DEFAULT_MONITOR_COL_WEIGHTS,
+            group_cache: None,
         }
+    }
+}
+
+impl MonitorViewState {
+    pub fn clear_cache(&mut self) {
+        self.group_cache = None;
     }
 }
 
@@ -131,25 +160,28 @@ impl ColLayout {
     }
 }
 
-struct DisplayGroup<'a> {
+struct DisplayGroup {
     group_key: String,
     pin_key: String,
     title: String,
+    title_lower: String,
     subtitle: String,
     primary_exe: String,
     primary_adapter_name: String,
     primary_adapter_kind: AdapterKind,
     primary_route: Option<TrafficRoute>,
-    members: Vec<&'a ProcessStats>,
+    member_exes: Vec<String>,
     down_rate: u64,
     up_rate: u64,
     session_down: u64,
     session_up: u64,
     child_count: usize,
     policy_rank: u8,
+    expandable: bool,
+    is_pinned: bool,
 }
 
-impl<'a> DisplayGroup<'a> {
+impl DisplayGroup {
     fn total_rate(&self) -> u64 {
         self.down_rate.saturating_add(self.up_rate)
     }
@@ -159,8 +191,24 @@ impl<'a> DisplayGroup<'a> {
     }
 
     fn is_expandable(&self) -> bool {
-        self.members.len() > 1 || self.members.first().is_some_and(|m| m.children.len() > 1)
+        self.expandable
     }
+}
+
+#[derive(Clone, Copy)]
+enum VirtualRowKind {
+    Group(usize),
+    SubExe { group_idx: usize, member_idx: usize },
+    SubPid { group_idx: usize, child_idx: usize },
+    PinnedBand,
+    Hairline,
+}
+
+#[derive(Clone, Copy)]
+struct VirtualRow {
+    y: f32,
+    height: f32,
+    kind: VirtualRowKind,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -168,8 +216,7 @@ pub fn show_monitor_view(
     ui: &mut egui::Ui,
     state: &mut MonitorViewState,
     snap: &Snapshot,
-    global_down_hist: &VecDeque<u64>,
-    global_up_hist: &VecDeque<u64>,
+    snapshot_gen: u64,
     pinned_apps: &[String],
     show_unattributed: bool,
     icons: &mut IconCache,
@@ -184,43 +231,83 @@ pub fn show_monitor_view(
         state.adapter_filter = AdapterFilter::All;
     }
 
-    // 1. 过滤、分组与排序
-    let query = state.search.trim().to_lowercase();
-    let all_groups_count = count_unfiltered_groups(snap, state.group_by_app, show_unattributed);
-    let mut groups = build_groups(
-        snap,
-        state.group_by_app,
-        show_unattributed,
-        &query,
-        state.filter,
-        state.adapter_filter,
-    );
+    // 1. 过滤、分组与排序（按快照代次与筛选条件缓存，交互帧零重算零分配）
+    let cache_hit = state.group_cache.as_ref().is_some_and(|c| {
+        c.key.snapshot_gen == snapshot_gen
+            && c.key.search == state.search
+            && c.key.filter == state.filter
+            && c.key.adapter_filter == state.adapter_filter
+            && c.key.sort_by == state.sort_by
+            && c.key.sort_desc == state.sort_desc
+            && c.key.group_by_app == state.group_by_app
+            && c.key.show_unattributed == show_unattributed
+            && c.key.pinned_apps.as_slice() == pinned_apps
+            && c.key.lang_id == Lang::current().id()
+    });
+    if !cache_hit {
+        let query = state.search.trim().to_lowercase();
+        let all_groups_count = count_unfiltered_groups(snap, state.group_by_app, show_unattributed);
+        let mut groups = build_groups(
+            snap,
+            state.group_by_app,
+            show_unattributed,
+            &query,
+            state.filter,
+            state.adapter_filter,
+        );
+        sort_groups_with_pins(&mut groups, pinned_apps, state.sort_by, state.sort_desc);
+        let pinned_set: HashSet<&str> = pinned_apps.iter().map(|s| s.as_str()).collect();
+        let mut pinned_visible_count = 0usize;
+        for g in &mut groups {
+            g.is_pinned = pinned_set.contains(g.pin_key.as_str());
+            if g.is_pinned {
+                pinned_visible_count += 1;
+            }
+        }
+        state.group_cache = Some(MonitorGroupCache {
+            key: MonitorCacheKey {
+                snapshot_gen,
+                search: state.search.clone(),
+                filter: state.filter,
+                adapter_filter: state.adapter_filter,
+                sort_by: state.sort_by,
+                sort_desc: state.sort_desc,
+                group_by_app: state.group_by_app,
+                show_unattributed,
+                pinned_apps: pinned_apps.to_vec(),
+                lang_id: Lang::current().id(),
+            },
+            all_groups_count,
+            pinned_visible_count,
+            groups,
+        });
+    }
 
-    sort_groups_with_pins(&mut groups, pinned_apps, state.sort_by, state.sort_desc);
-    let pinned_visible_count = groups
-        .iter()
-        .filter(|g| pinned_apps.contains(&g.pin_key))
-        .count();
+    let cache = state.group_cache.as_ref().expect("monitor group cache populated");
+    let all_groups_count = cache.all_groups_count;
+    let pinned_visible_count = cache.pinned_visible_count;
+    let groups_len = cache.groups.len();
+    let first_exe = cache.groups.first().map(|g| g.primary_exe.clone());
 
     if state.selected_exe.is_none()
-        && let Some(first) = groups.first()
+        && let Some(first) = first_exe
     {
-        state.selected_exe = Some(first.primary_exe.clone());
+        state.selected_exe = Some(first);
     }
 
     // 2. Band 1: Geist 通透 Hero 脉搏带（左侧大号等宽读数 + 物理出口摘要，右侧全宽流畅脉搏波形）
-    draw_hero_pulse_strip(ui, snap, global_down_hist, global_up_hist, p);
+    draw_hero_pulse_strip(ui, snap, p);
     full_hairline(ui, p.border);
 
     // 3. Band 2: 一体化极简筛选条（无塑料框，纯文字筛选标签 + 内联搜索 + 网卡切换）
-    let has_active_filter = !query.is_empty()
+    let has_active_filter = !state.search.trim().is_empty()
         || state.filter != FilterMode::All
         || state.adapter_filter != AdapterFilter::All;
     draw_filter_strip(
         ui,
         state,
         snap,
-        groups.len(),
+        groups_len,
         all_groups_count,
         has_active_filter,
         p,
@@ -347,118 +434,226 @@ pub fn show_monitor_view(
 
             full_hairline(ui, p.border);
 
-            if groups.is_empty() {
+            if groups_len == 0 {
                 ui.centered_and_justified(|ui| {
                     ui.label(RichText::new(tr!(EmptyProcessList)).color(p.text_muted));
                 });
                 return;
             }
 
+            let cache = state
+                .group_cache
+                .as_ref()
+                .expect("monitor group cache populated");
+            let groups = &cache.groups;
+
+            // 构建扁平虚拟行布局（精确累加每一行高度，支持按视口二分裁剪，O(可见行数) 渲染）
+            let mut vrows: Vec<VirtualRow> = Vec::with_capacity(groups.len() * 2 + 8);
+            let mut y = 0.0f32;
+            for (row_idx, g) in groups.iter().enumerate() {
+                vrows.push(VirtualRow {
+                    y,
+                    height: 46.0,
+                    kind: VirtualRowKind::Group(row_idx),
+                });
+                y += 46.0;
+
+                if g.is_expandable() && state.expanded_groups.contains(&g.group_key) {
+                    if g.member_exes.len() > 1 {
+                        for member_idx in 0..g.member_exes.len() {
+                            if snap.processes.contains_key(&g.member_exes[member_idx]) {
+                                vrows.push(VirtualRow {
+                                    y,
+                                    height: 34.0,
+                                    kind: VirtualRowKind::SubExe {
+                                        group_idx: row_idx,
+                                        member_idx,
+                                    },
+                                });
+                                y += 34.0;
+                            }
+                        }
+                    } else if let Some(only) =
+                        g.member_exes.first().and_then(|k| snap.processes.get(k))
+                    {
+                        for child_idx in 0..only.children.len() {
+                            vrows.push(VirtualRow {
+                                y,
+                                height: 28.0,
+                                kind: VirtualRowKind::SubPid {
+                                    group_idx: row_idx,
+                                    child_idx,
+                                },
+                            });
+                            y += 28.0;
+                        }
+                    }
+                }
+
+                if pinned_visible_count > 0
+                    && row_idx + 1 == pinned_visible_count
+                    && row_idx + 1 < groups.len()
+                {
+                    vrows.push(VirtualRow {
+                        y,
+                        height: 22.0,
+                        kind: VirtualRowKind::PinnedBand,
+                    });
+                    y += 22.0;
+                } else {
+                    vrows.push(VirtualRow {
+                        y,
+                        height: 1.0,
+                        kind: VirtualRowKind::Hairline,
+                    });
+                    y += 1.0;
+                }
+            }
+            let total_h = y;
+
             let popup_open = egui::Popup::is_any_open(ui.ctx());
             let scroll_h = (list_h - 33.0).max(110.0);
+            let col_weights = state.col_weights;
+            let mut toggle_expand_key: Option<String> = None;
+            let mut next_selected: Option<String> = None;
+
             egui::ScrollArea::vertical()
                 .id_salt("geist_process_list")
                 .vscroll(!popup_open)
                 .max_height(scroll_h)
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
+                .show_viewport(ui, |ui, viewport| {
                     ui.spacing_mut().item_spacing.y = 0.0;
+                    let content_w = ui.available_width();
+                    let min_y = (viewport.min.y - 48.0).max(0.0);
+                    let max_y = viewport.max.y + 48.0;
 
-                    for (row_idx, g) in groups.iter().enumerate() {
-                        let is_pinned = pinned_apps.contains(&g.pin_key);
-                        let expanded = state.expanded_groups.contains(&g.group_key);
-                        let is_selected = state
-                            .selected_exe
-                            .as_deref()
-                            .is_some_and(|sel| g.members.iter().any(|m| m.exe_path == sel));
+                    let first = vrows.partition_point(|r| r.y + r.height < min_y);
+                    let last = vrows.partition_point(|r| r.y <= max_y);
 
-                        let row_resp = draw_group_row(
-                            ui,
-                            g,
-                            snap,
-                            icons,
-                            p,
-                            &state.col_weights,
-                            expanded,
-                            is_selected,
-                            is_pinned,
-                            popup_open,
-                        );
+                    let top_pad = vrows.get(first).map_or(total_h, |r| r.y);
+                    if top_pad > 0.0 {
+                        ui.allocate_space(Vec2::new(content_w, top_pad));
+                    }
 
-                        if row_resp.toggle_expand {
-                            if expanded {
-                                state.expanded_groups.remove(&g.group_key);
-                            } else {
-                                state.expanded_groups.insert(g.group_key.clone());
+                    let mut rendered_end_y = top_pad;
+                    for vr in &vrows[first..last] {
+                        rendered_end_y = vr.y + vr.height;
+                        match vr.kind {
+                            VirtualRowKind::Group(row_idx) => {
+                                let g = &groups[row_idx];
+                                let expanded = state.expanded_groups.contains(&g.group_key);
+                                let is_selected = state.selected_exe.as_deref().is_some_and(
+                                    |sel| g.member_exes.iter().any(|exe| exe == sel),
+                                );
+                                let row_resp = draw_group_row(
+                                    ui,
+                                    g,
+                                    snap,
+                                    icons,
+                                    p,
+                                    &col_weights,
+                                    expanded,
+                                    is_selected,
+                                    g.is_pinned,
+                                    popup_open,
+                                );
+                                if row_resp.toggle_expand {
+                                    toggle_expand_key = Some(g.group_key.clone());
+                                }
+                                if row_resp.select {
+                                    next_selected = Some(g.primary_exe.clone());
+                                }
+                                if let Some(a) = row_resp.action {
+                                    action = Some(a);
+                                }
                             }
-                        }
-                        if row_resp.select {
-                            state.selected_exe = Some(g.primary_exe.clone());
-                        }
-                        if let Some(a) = row_resp.action {
-                            action = Some(a);
-                        }
-
-                        if expanded && g.is_expandable() {
-                            if g.members.len() > 1 {
-                                for m in &g.members {
-                                    let child_sel = state.selected_exe.as_deref()
-                                        == Some(m.exe_path.as_str());
+                            VirtualRowKind::SubExe {
+                                group_idx,
+                                member_idx,
+                            } => {
+                                let exe = &groups[group_idx].member_exes[member_idx];
+                                if let Some(m) = snap.processes.get(exe) {
+                                    let child_sel =
+                                        state.selected_exe.as_deref() == Some(m.exe_path.as_str());
                                     if let Some(sub_act) = draw_sub_exe_row(
                                         ui,
                                         m,
                                         snap.rules.get(&m.exe_path),
                                         p,
-                                        &state.col_weights,
+                                        &col_weights,
                                         child_sel,
                                     ) {
                                         match sub_act {
-                                            SubRowEvent::Select(exe) => {
-                                                state.selected_exe = Some(exe);
-                                            }
+                                            SubRowEvent::Select(exe) => next_selected = Some(exe),
                                             SubRowEvent::Action(a) => action = Some(a),
                                         }
                                     }
                                 }
-                            } else if let Some(only) = g.members.first() {
-                                for child in &only.children {
-                                    draw_sub_pid_row(ui, child, p, &state.col_weights);
+                            }
+                            VirtualRowKind::SubPid {
+                                group_idx,
+                                child_idx,
+                            } => {
+                                if let Some(only) = groups[group_idx]
+                                    .member_exes
+                                    .first()
+                                    .and_then(|k| snap.processes.get(k))
+                                    && let Some(child) = only.children.get(child_idx)
+                                {
+                                    draw_sub_pid_row(ui, child, p, &col_weights);
                                 }
                             }
-                        }
-
-                        if pinned_visible_count > 0
-                            && row_idx + 1 == pinned_visible_count
-                            && row_idx + 1 < groups.len()
-                        {
-                            let (band, _) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), 22.0),
-                                Sense::hover(),
-                            );
-                            ui.painter().rect_filled(band, 0.0, p.bg_table_header);
-                            ui.painter().line_segment(
-                                [band.left_top(), band.right_top()],
-                                Stroke::new(1.0, p.border_subtle),
-                            );
-                            ui.painter().line_segment(
-                                [band.left_bottom(), band.right_bottom()],
-                                Stroke::new(1.0, p.border),
-                            );
-                            let mut cu = ui.new_child(
-                                egui::UiBuilder::new()
-                                    .max_rect(band.shrink2(Vec2::new(20.0, 0.0)))
-                                    .layout(Layout::left_to_right(Align::Center)),
-                            );
-                            cu.label(
-                                RichText::new(trf!(PinnedSectionLabel, count = pinned_visible_count))
+                            VirtualRowKind::PinnedBand => {
+                                let (band, _) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 22.0),
+                                    Sense::hover(),
+                                );
+                                ui.painter().rect_filled(band, 0.0, p.bg_table_header);
+                                ui.painter().line_segment(
+                                    [band.left_top(), band.right_top()],
+                                    Stroke::new(1.0, p.border_subtle),
+                                );
+                                ui.painter().line_segment(
+                                    [band.left_bottom(), band.right_bottom()],
+                                    Stroke::new(1.0, p.border),
+                                );
+                                let mut cu = ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(band.shrink2(Vec2::new(20.0, 0.0)))
+                                        .layout(Layout::left_to_right(Align::Center)),
+                                );
+                                cu.label(
+                                    RichText::new(trf!(
+                                        PinnedSectionLabel,
+                                        count = pinned_visible_count
+                                    ))
                                     .size(10.5)
                                     .color(p.text_muted),
-                            );
-                        } else {
-                            full_hairline(ui, p.border_subtle);
+                                );
+                            }
+                            VirtualRowKind::Hairline => {
+                                full_hairline(ui, p.border_subtle);
+                            }
                         }
                     }
+
+                    let bottom_pad = (total_h - rendered_end_y).max(0.0);
+                    if bottom_pad > 0.0 {
+                        ui.allocate_space(Vec2::new(content_w, bottom_pad));
+                    }
                 });
+
+            if let Some(key) = toggle_expand_key {
+                if state.expanded_groups.contains(&key) {
+                    state.expanded_groups.remove(&key);
+                } else {
+                    state.expanded_groups.insert(key);
+                }
+            }
+            if let Some(sel) = next_selected {
+                state.selected_exe = Some(sel);
+            }
         },
     );
 
@@ -476,13 +671,7 @@ pub fn show_monitor_view(
 }
 
 /// Band 1: Geist 顶部通透 Hero 脉搏带（左侧分层大读数 + 物理网卡/代理摘要，右侧宽幅平滑波形）。
-fn draw_hero_pulse_strip(
-    ui: &mut egui::Ui,
-    snap: &Snapshot,
-    down_hist: &VecDeque<u64>,
-    up_hist: &VecDeque<u64>,
-    p: &Palette,
-) {
+fn draw_hero_pulse_strip(ui: &mut egui::Ui, snap: &Snapshot, p: &Palette) {
     egui::Frame::NONE
         .fill(p.bg_canvas)
         .inner_margin(egui::Margin::symmetric(20, 14))
@@ -663,7 +852,13 @@ fn draw_hero_pulse_strip(
                 );
 
                 // 右侧：宽幅通透实时脉搏波形
-                draw_hero_pulse_chart(ui, down_hist, up_hist, 72.0, p);
+                draw_hero_pulse_chart(
+                    ui,
+                    &snap.global_down_history,
+                    &snap.global_up_history,
+                    72.0,
+                    p,
+                );
             });
         });
 }
@@ -857,7 +1052,7 @@ struct GroupRowResult {
 #[allow(clippy::too_many_arguments)]
 fn draw_group_row(
     ui: &mut egui::Ui,
-    g: &DisplayGroup<'_>,
+    g: &DisplayGroup,
     snap: &Snapshot,
     icons: &mut IconCache,
     p: &Palette,
@@ -903,7 +1098,7 @@ fn draw_group_row(
 
     let cols = ColLayout::compute(row_rect, col_weights);
     let primary_rule = snap.rules.get(&g.primary_exe);
-    let primary_proc = g.members.first().copied();
+    let primary_proc = snap.processes.get(&g.primary_exe);
 
     // Col 0: 展开箭头 + 真实程序图标 + 友好软件名 + 安静单行副标题（零彩色药丸堆砌）
     paint_cell_left(ui, cols.rect(row_rect, 0), |ui| {
@@ -1537,9 +1732,9 @@ fn draw_bottom_bar(
                                 }
                             });
 
-                            // 克制签名信息行（无重底色药丸）
-                            match cached_file_signature(&proc_s.exe_path) {
-                                SignatureStatus::Signed(signer) => {
+                            // 克制签名信息行（异步后台校验，点击大文件不阻塞渲染主线程）
+                            match poll_file_signature(ui.ctx(), &proc_s.exe_path) {
+                                Some(SignatureStatus::Signed(signer)) => {
                                     let label = trf!(SigSigned, signer = signer);
                                     ui.horizontal(|ui| {
                                         tiny_dot(ui, p.ok);
@@ -1554,7 +1749,7 @@ fn draw_bottom_bar(
                                         .on_hover_text(&label);
                                     });
                                 }
-                                SignatureStatus::Unsigned => {
+                                Some(SignatureStatus::Unsigned) => {
                                     ui.horizontal(|ui| {
                                         tiny_dot(ui, p.warn_accent);
                                         ui.label(
@@ -1564,7 +1759,7 @@ fn draw_bottom_bar(
                                         );
                                     });
                                 }
-                                SignatureStatus::Unknown => {}
+                                Some(SignatureStatus::Unknown) | None => {}
                             }
 
                             if proc_s.exe_path == UNKNOWN_EXE {
@@ -2133,14 +2328,14 @@ fn draw_bottom_bar(
     action
 }
 
-fn build_groups<'a>(
-    snap: &'a Snapshot,
+fn build_groups(
+    snap: &Snapshot,
     group_by_app: bool,
     show_unattributed: bool,
     query: &str,
     filter: FilterMode,
     adapter_filter: AdapterFilter,
-) -> Vec<DisplayGroup<'a>> {
+) -> Vec<DisplayGroup> {
     let hw_indices: HashSet<u32> = snap
         .adapters
         .iter()
@@ -2148,7 +2343,7 @@ fn build_groups<'a>(
         .map(|a| a.if_idx)
         .collect();
 
-    let filtered: Vec<&'a ProcessStats> = snap
+    let filtered: Vec<&ProcessStats> = snap
         .processes
         .values()
         .filter(|ps| {
@@ -2221,30 +2416,34 @@ fn build_groups<'a>(
             .into_iter()
             .map(|ps| {
                 let policy_rank = compute_policy_rank(ps, snap.rules.get(&ps.exe_path));
-            let (primary_route, primary_adapter_name, primary_adapter_kind) =
-                pick_dominant_route_adapter(&[ps]);
-            DisplayGroup {
-                group_key: ps.exe_path.clone(),
-                pin_key: ps.display_title.trim().to_lowercase(),
-                title: ps.display_title.clone(),
-                subtitle: format_single_sub(ps),
-                primary_exe: ps.exe_path.clone(),
-                primary_adapter_name,
-                primary_adapter_kind,
-                primary_route,
+                let (primary_route, primary_adapter_name, primary_adapter_kind) =
+                    pick_dominant_route_adapter(&[ps]);
+                let title_lower = ps.display_title.to_lowercase();
+                DisplayGroup {
+                    group_key: ps.exe_path.clone(),
+                    pin_key: ps.display_title.trim().to_lowercase(),
+                    title: ps.display_title.clone(),
+                    title_lower,
+                    subtitle: format_single_sub(ps),
+                    primary_exe: ps.exe_path.clone(),
+                    primary_adapter_name,
+                    primary_adapter_kind,
+                    primary_route,
                     down_rate: ps.down_rate,
                     up_rate: ps.up_rate,
                     session_down: ps.session_down,
                     session_up: ps.session_up,
                     child_count: ps.children.len().max(1),
                     policy_rank,
-                    members: vec![ps],
+                    expandable: ps.children.len() > 1,
+                    is_pinned: false,
+                    member_exes: vec![ps.exe_path.clone()],
                 }
             })
             .collect();
     }
 
-    let mut grouped: HashMap<String, Vec<&'a ProcessStats>> = HashMap::new();
+    let mut grouped: HashMap<String, Vec<&ProcessStats>> = HashMap::new();
     for ps in filtered {
         let key = ps.display_title.trim().to_lowercase();
         grouped.entry(key).or_default().push(ps);
@@ -2270,6 +2469,7 @@ fn build_groups<'a>(
             } else {
                 primary.children.len().max(1)
             };
+            let expandable = members.len() > 1 || primary.children.len() > 1;
             let subtitle = if members.len() > 1 {
                 format!(
                     "{} · {} {}",
@@ -2288,37 +2488,47 @@ fn build_groups<'a>(
                 .unwrap_or(0);
             let (primary_route, primary_adapter_name, primary_adapter_kind) =
                 pick_dominant_route_adapter(&members);
+            let title_lower = primary.display_title.to_lowercase();
+            let member_exes = members.iter().map(|m| m.exe_path.clone()).collect();
 
             DisplayGroup {
                 pin_key: group_key.clone(),
                 group_key,
                 title: primary.display_title.clone(),
+                title_lower,
                 subtitle,
                 primary_exe: primary.exe_path.clone(),
                 primary_adapter_name,
                 primary_adapter_kind,
                 primary_route,
-                members,
+                member_exes,
                 down_rate,
                 up_rate,
                 session_down,
                 session_up,
                 child_count,
                 policy_rank,
+                expandable,
+                is_pinned: false,
             }
         })
         .collect()
 }
 
 fn sort_groups_with_pins(
-    groups: &mut [DisplayGroup<'_>],
+    groups: &mut [DisplayGroup],
     pinned_apps: &[String],
     sort_by: SortField,
     sort_desc: bool,
 ) {
+    let pin_order: HashMap<&str, usize> = pinned_apps
+        .iter()
+        .enumerate()
+        .map(|(idx, k)| (k.as_str(), idx))
+        .collect();
     groups.sort_by(|a, b| {
-        let pa = pinned_apps.iter().position(|k| k == &a.pin_key);
-        let pb = pinned_apps.iter().position(|k| k == &b.pin_key);
+        let pa = pin_order.get(a.pin_key.as_str()).copied();
+        let pb = pin_order.get(b.pin_key.as_str()).copied();
         match (pa, pb) {
             (Some(ia), Some(ib)) => ia
                 .cmp(&ib)
@@ -2346,10 +2556,10 @@ fn sort_groups_with_pins(
                         .policy_rank
                         .cmp(&b.policy_rank)
                         .then_with(|| a.total_rate().cmp(&b.total_rate())),
-                    SortField::Name => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+                    SortField::Name => a.title_lower.cmp(&b.title_lower),
                 };
                 let directed = if sort_desc { ord.reverse() } else { ord };
-                directed.then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                directed.then_with(|| a.title_lower.cmp(&b.title_lower))
             }
         }
     });
@@ -2435,7 +2645,7 @@ fn pick_dominant_route_adapter(members: &[&ProcessStats]) -> (Option<TrafficRout
     }
 }
 
-fn format_group_route_nic(g: &DisplayGroup<'_>, p: &Palette) -> Option<(Color32, String)> {
+fn format_group_route_nic(g: &DisplayGroup, p: &Palette) -> Option<(Color32, String)> {
     let nic = if g.primary_route == Some(TrafficRoute::LocalProxy) {
         (!g.primary_adapter_name.is_empty()).then(|| g.primary_adapter_name.clone())
     } else if !g.primary_adapter_name.is_empty() && g.primary_adapter_kind != AdapterKind::Loopback {

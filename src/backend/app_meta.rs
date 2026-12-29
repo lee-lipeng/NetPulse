@@ -3,11 +3,13 @@
 //! 2. 通过 `SHGetFileInfoW` + `GetDIBits` 提取真实程序图标（32×32 RGBA）供 UI 渲染缓存。
 //! 3. 兼容系统进程与无图标 exe，程序化生成干净的现代默认图标。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
+
+use eframe::egui;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::Graphics::Gdi::{
@@ -54,12 +56,59 @@ pub struct AppIconRgba {
     pub rgba: Vec<u8>,
 }
 
+const MAX_FRIENDLY_NAME_CACHE: usize = 1024;
+const MAX_SIGNATURE_CACHE: usize = 512;
+
 static FRIENDLY_NAME_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 static SIGNATURE_CACHE: OnceLock<Mutex<HashMap<String, SignatureStatus>>> = OnceLock::new();
+static SIGNATURE_PENDING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+/// 非阻塞查询可执行文件的 Authenticode 数字签名：
+/// - 缓存命中直接返回 `Some(status)`；
+/// - 未命中时派发到后台线程执行离线校验并在完成后触发 `ctx.request_repaint()`，绝不卡顿 UI 主线程。
+pub fn poll_file_signature(ctx: &egui::Context, exe_path: &str) -> Option<SignatureStatus> {
+    if exe_path == SYSTEM_EXE {
+        return Some(SignatureStatus::Signed("Microsoft Windows".to_string()));
+    }
+    if exe_path == UNKNOWN_EXE || exe_path.starts_with("pid:") {
+        return Some(SignatureStatus::Unknown);
+    }
+
+    let key = exe_path.to_lowercase();
+    let cache = SIGNATURE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap().get(&key) {
+        return Some(hit.clone());
+    }
+
+    let pending = SIGNATURE_PENDING.get_or_init(|| Mutex::new(HashSet::new()));
+    let should_spawn = pending.lock().unwrap().insert(key.clone());
+    if should_spawn {
+        let exe_owned = exe_path.to_string();
+        let wake = ctx.clone();
+        std::thread::spawn(move || {
+            let status = if Path::new(&exe_owned).exists() {
+                inspect_file_signature(&exe_owned)
+            } else {
+                SignatureStatus::Unknown
+            };
+            {
+                let mut guard = cache.lock().unwrap();
+                if guard.len() >= MAX_SIGNATURE_CACHE {
+                    guard.clear();
+                }
+                guard.insert(key.clone(), status);
+            }
+            pending.lock().unwrap().remove(&key);
+            wake.request_repaint();
+        });
+    }
+    None
+}
 
 /// 按需离线验证可执行文件的 Authenticode 数字签名（带缓存，支持嵌入式签名与 Windows 系统目录 `.cat` 签名）。
 ///
-/// 仅在 UI 展示选中程序详情时调用，严格使用 `WTD_REVOKE_NONE | WTD_CACHE_ONLY_URL_RETRIEVAL` 绝不联网阻塞。
+/// 严格使用 `WTD_REVOKE_NONE | WTD_CACHE_ONLY_URL_RETRIEVAL` 绝不联网阻塞。
+#[cfg(test)]
 pub fn cached_file_signature(exe_path: &str) -> SignatureStatus {
     if exe_path == SYSTEM_EXE {
         return SignatureStatus::Signed("Microsoft Windows".to_string());
@@ -74,7 +123,11 @@ pub fn cached_file_signature(exe_path: &str) -> SignatureStatus {
     }
 
     let status = inspect_file_signature(exe_path);
-    cache.lock().unwrap().insert(key, status.clone());
+    let mut guard = cache.lock().unwrap();
+    if guard.len() >= MAX_SIGNATURE_CACHE {
+        guard.clear();
+    }
+    guard.insert(key, status.clone());
     status
 }
 
@@ -403,7 +456,11 @@ pub fn friendly_app_title(exe_path: &str) -> String {
             .unwrap_or(&base)
             .to_string()
     });
-    cache.lock().unwrap().insert(key, resolved.clone());
+    let mut guard = cache.lock().unwrap();
+    if guard.len() >= MAX_FRIENDLY_NAME_CACHE {
+        guard.clear();
+    }
+    guard.insert(key, resolved.clone());
     resolved
 }
 
@@ -508,20 +565,50 @@ fn is_good_display_title(s: &str) -> bool {
     )
 }
 
+/// 尝试提取指定可执行文件的真实 32×32 RGBA 图标（不含默认回退图，方便 UI 共享默认纹理）。
+pub fn extract_real_app_icon(exe_path: &str) -> Option<AppIconRgba> {
+    if exe_path == SYSTEM_EXE || exe_path == UNKNOWN_EXE || exe_path.starts_with("pid:") {
+        return None;
+    }
+    if Path::new(exe_path).exists() {
+        extract_shell_icon_rgba(exe_path)
+    } else {
+        None
+    }
+}
+
+/// 生成三种共享默认回退图标之一（System / Unknown / Generic App）。
+pub fn make_fallback_icon(kind: FallbackIconKind) -> AppIconRgba {
+    match kind {
+        FallbackIconKind::System => {
+            fallback_icon([0x64, 0x74, 0x8B], [0xE2, 0xE8, 0xF0], FallbackKind::Chip)
+        }
+        FallbackIconKind::Unknown => {
+            fallback_icon([0x47, 0x55, 0x69], [0x94, 0xA3, 0xB8], FallbackKind::Globe)
+        }
+        FallbackIconKind::GenericApp => {
+            fallback_icon([0x33, 0x41, 0x55], [0x38, 0xBD, 0xF8], FallbackKind::App)
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FallbackIconKind {
+    System,
+    Unknown,
+    GenericApp,
+}
+
 /// 提取指定可执行文件的 32×32 RGBA 图标；提取失败时返回与类型匹配的默认矢量风图标。
+#[cfg(test)]
 pub fn extract_app_icon(exe_path: &str) -> AppIconRgba {
     if exe_path == SYSTEM_EXE {
-        return fallback_icon([0x64, 0x74, 0x8B], [0xE2, 0xE8, 0xF0], FallbackKind::Chip);
+        return make_fallback_icon(FallbackIconKind::System);
     }
     if exe_path == UNKNOWN_EXE {
-        return fallback_icon([0x47, 0x55, 0x69], [0x94, 0xA3, 0xB8], FallbackKind::Globe);
+        return make_fallback_icon(FallbackIconKind::Unknown);
     }
-    if Path::new(exe_path).exists()
-        && let Some(icon) = extract_shell_icon_rgba(exe_path)
-    {
-        return icon;
-    }
-    fallback_icon([0x33, 0x41, 0x55], [0x38, 0xBD, 0xF8], FallbackKind::App)
+    extract_real_app_icon(exe_path).unwrap_or_else(|| make_fallback_icon(FallbackIconKind::GenericApp))
 }
 
 fn extract_shell_icon_rgba(exe_path: &str) -> Option<AppIconRgba> {

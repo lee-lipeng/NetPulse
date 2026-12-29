@@ -45,6 +45,9 @@ impl TrafficDb {
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA busy_timeout = 2500;
+            PRAGMA cache_size = -1024;
+            PRAGMA wal_autocheckpoint = 200;
+            PRAGMA temp_store = FILE;
 
             CREATE TABLE IF NOT EXISTS traffic_minutely (
                 exe_path    TEXT NOT NULL,

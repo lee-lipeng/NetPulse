@@ -87,15 +87,18 @@ pub struct SocketSnapshot {
 }
 
 /// 读取系统全部 IPv4/IPv6 TCP 与 UDP 端口归属表（含服务名与 TCP 状态），并解析新出现的 PID 路径与命令行。
-pub fn query_socket_tables(known_pids: &HashSet<u32>) -> SocketSnapshot {
+///
+/// 复用调用方已缓存的 `known_pids` 路径，避免对已解析的 LISTEN 端口每 2 秒重复 `OpenProcess`。
+pub fn query_socket_tables(known_pids: &HashMap<u32, Option<String>>) -> SocketSnapshot {
     let mut rows = Vec::new();
     let mut complete = true;
+    let mut scratch = Vec::with_capacity(512);
 
     for (proto, res, label) in [
-        (IPPROTO_TCP, query_tcp_table(AF_INET), "IPv4 TCP"),
-        (IPPROTO_TCP, query_tcp_table(AF_INET6), "IPv6 TCP"),
-        (IPPROTO_UDP, query_udp_table(AF_INET), "IPv4 UDP"),
-        (IPPROTO_UDP, query_udp_table(AF_INET6), "IPv6 UDP"),
+        (IPPROTO_TCP, query_tcp_table(AF_INET, &mut scratch), "IPv4 TCP"),
+        (IPPROTO_TCP, query_tcp_table(AF_INET6, &mut scratch), "IPv6 TCP"),
+        (IPPROTO_UDP, query_udp_table(AF_INET, &mut scratch), "IPv4 UDP"),
+        (IPPROTO_UDP, query_udp_table(AF_INET6, &mut scratch), "IPv6 UDP"),
     ] {
         match res {
             Ok(found) => rows.extend(found.into_iter().map(|r| SocketTableRow {
@@ -116,14 +119,12 @@ pub fn query_socket_tables(known_pids: &HashSet<u32>) -> SocketSnapshot {
     let mut seen = HashSet::new();
     let mut resolved = Vec::new();
     let mut cmdlines = Vec::new();
-    let mut local_path_cache: HashMap<u32, String> = HashMap::new();
+    let mut local_path_cache: HashMap<u32, Option<String>> = HashMap::new();
 
     for row in &rows {
-        if !known_pids.contains(&row.pid) && seen.insert(row.pid) {
+        if !known_pids.contains_key(&row.pid) && seen.insert(row.pid) {
             let path = resolve_pid_path(row.pid);
-            if let Some(ref p) = path {
-                local_path_cache.insert(row.pid, p.clone());
-            }
+            local_path_cache.insert(row.pid, path.clone());
             resolved.push((row.pid, path));
             cmdlines.push((row.pid, query_process_cmdline(row.pid)));
         }
@@ -137,13 +138,13 @@ pub fn query_socket_tables(known_pids: &HashSet<u32>) -> SocketSnapshot {
             && row.local.port() != 0
             && row.pid != 0
         {
-            let exe = if let Some(p) = local_path_cache.get(&row.pid) {
-                Some(p.clone())
+            let exe = if let Some(cached) = known_pids.get(&row.pid) {
+                cached.clone()
+            } else if let Some(cached) = local_path_cache.get(&row.pid) {
+                cached.clone()
             } else {
                 let p = resolve_pid_path(row.pid);
-                if let Some(ref s) = p {
-                    local_path_cache.insert(row.pid, s.clone());
-                }
+                local_path_cache.insert(row.pid, p.clone());
                 p
             };
             if let Some(exe) = exe {
@@ -178,7 +179,7 @@ fn query_image_path(pid: u32) -> Option<String> {
     }
     unsafe {
         let handle: HANDLE = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = vec![0u16; 512];
+        let mut buf = [0u16; 512];
         let mut size = buf.len() as u32;
         let res = QueryFullProcessImageNameW(
             handle,
@@ -229,7 +230,7 @@ unsafe fn extract_service_from_module_buf(buf: &[u8]) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-fn resolve_tcp_v4_service(row: &MIB_TCPROW_OWNER_MODULE) -> Option<String> {
+fn resolve_tcp_v4_service(row: &MIB_TCPROW_OWNER_MODULE, buf: &mut Vec<u8>) -> Option<String> {
     if row.OwningModuleInfo[0] == 0 {
         return None;
     }
@@ -244,7 +245,7 @@ fn resolve_tcp_v4_service(row: &MIB_TCPROW_OWNER_MODULE) -> Option<String> {
         if size == 0 || size > 16 * 1024 {
             return None;
         }
-        let mut buf = vec![0u8; size as usize];
+        buf.resize(size as usize, 0);
         let ret = GetOwnerModuleFromTcpEntry(
             row,
             TCPIP_OWNER_MODULE_INFO_BASIC,
@@ -254,11 +255,11 @@ fn resolve_tcp_v4_service(row: &MIB_TCPROW_OWNER_MODULE) -> Option<String> {
         if ret != NO_ERROR {
             return None;
         }
-        extract_service_from_module_buf(&buf)
+        extract_service_from_module_buf(&buf[..size as usize])
     }
 }
 
-fn resolve_tcp_v6_service(row: &MIB_TCP6ROW_OWNER_MODULE) -> Option<String> {
+fn resolve_tcp_v6_service(row: &MIB_TCP6ROW_OWNER_MODULE, buf: &mut Vec<u8>) -> Option<String> {
     if row.OwningModuleInfo[0] == 0 {
         return None;
     }
@@ -273,7 +274,7 @@ fn resolve_tcp_v6_service(row: &MIB_TCP6ROW_OWNER_MODULE) -> Option<String> {
         if size == 0 || size > 16 * 1024 {
             return None;
         }
-        let mut buf = vec![0u8; size as usize];
+        buf.resize(size as usize, 0);
         let ret = GetOwnerModuleFromTcp6Entry(
             row,
             TCPIP_OWNER_MODULE_INFO_BASIC,
@@ -283,11 +284,11 @@ fn resolve_tcp_v6_service(row: &MIB_TCP6ROW_OWNER_MODULE) -> Option<String> {
         if ret != NO_ERROR {
             return None;
         }
-        extract_service_from_module_buf(&buf)
+        extract_service_from_module_buf(&buf[..size as usize])
     }
 }
 
-fn resolve_udp_v4_service(row: &MIB_UDPROW_OWNER_MODULE) -> Option<String> {
+fn resolve_udp_v4_service(row: &MIB_UDPROW_OWNER_MODULE, buf: &mut Vec<u8>) -> Option<String> {
     if row.OwningModuleInfo[0] == 0 {
         return None;
     }
@@ -302,7 +303,7 @@ fn resolve_udp_v4_service(row: &MIB_UDPROW_OWNER_MODULE) -> Option<String> {
         if size == 0 || size > 16 * 1024 {
             return None;
         }
-        let mut buf = vec![0u8; size as usize];
+        buf.resize(size as usize, 0);
         let ret = GetOwnerModuleFromUdpEntry(
             row,
             TCPIP_OWNER_MODULE_INFO_BASIC,
@@ -312,11 +313,11 @@ fn resolve_udp_v4_service(row: &MIB_UDPROW_OWNER_MODULE) -> Option<String> {
         if ret != NO_ERROR {
             return None;
         }
-        extract_service_from_module_buf(&buf)
+        extract_service_from_module_buf(&buf[..size as usize])
     }
 }
 
-fn resolve_udp_v6_service(row: &MIB_UDP6ROW_OWNER_MODULE) -> Option<String> {
+fn resolve_udp_v6_service(row: &MIB_UDP6ROW_OWNER_MODULE, buf: &mut Vec<u8>) -> Option<String> {
     if row.OwningModuleInfo[0] == 0 {
         return None;
     }
@@ -331,7 +332,7 @@ fn resolve_udp_v6_service(row: &MIB_UDP6ROW_OWNER_MODULE) -> Option<String> {
         if size == 0 || size > 16 * 1024 {
             return None;
         }
-        let mut buf = vec![0u8; size as usize];
+        buf.resize(size as usize, 0);
         let ret = GetOwnerModuleFromUdp6Entry(
             row,
             TCPIP_OWNER_MODULE_INFO_BASIC,
@@ -341,19 +342,19 @@ fn resolve_udp_v6_service(row: &MIB_UDP6ROW_OWNER_MODULE) -> Option<String> {
         if ret != NO_ERROR {
             return None;
         }
-        extract_service_from_module_buf(&buf)
+        extract_service_from_module_buf(&buf[..size as usize])
     }
 }
 
-fn query_tcp_table(family: u32) -> anyhow::Result<Vec<RawRow>> {
+fn query_tcp_table(family: u32, scratch: &mut Vec<u8>) -> anyhow::Result<Vec<RawRow>> {
     // 优先使用 OWNER_MODULE 表以精准拆解 svchost.exe 等宿主进程的具体服务名
-    if let Ok(rows) = query_tcp_table_owner_module(family) {
+    if let Ok(rows) = query_tcp_table_owner_module(family, scratch) {
         return Ok(rows);
     }
     query_tcp_table_owner_pid(family)
 }
 
-fn query_tcp_table_owner_module(family: u32) -> anyhow::Result<Vec<RawRow>> {
+fn query_tcp_table_owner_module(family: u32, scratch: &mut Vec<u8>) -> anyhow::Result<Vec<RawRow>> {
     unsafe {
         let mut size: u32 = 0;
         GetExtendedTcpTable(None, &mut size, false, family, TCP_TABLE_OWNER_MODULE_ALL, 0);
@@ -389,7 +390,7 @@ fn query_tcp_table_owner_module(family: u32) -> anyhow::Result<Vec<RawRow>> {
                     )),
                     owning_pid: r.dwOwningPid,
                     tcp_state: TcpConnState::from_mib(r.dwState),
-                    service_name: resolve_tcp_v4_service(r),
+                    service_name: resolve_tcp_v4_service(r, scratch),
                 })
                 .collect())
         } else {
@@ -408,7 +409,7 @@ fn query_tcp_table_owner_module(family: u32) -> anyhow::Result<Vec<RawRow>> {
                     )),
                     owning_pid: r.dwOwningPid,
                     tcp_state: TcpConnState::from_mib(r.dwState),
-                    service_name: resolve_tcp_v6_service(r),
+                    service_name: resolve_tcp_v6_service(r, scratch),
                 })
                 .collect())
         }
@@ -477,14 +478,14 @@ fn query_tcp_table_owner_pid(family: u32) -> anyhow::Result<Vec<RawRow>> {
     }
 }
 
-fn query_udp_table(family: u32) -> anyhow::Result<Vec<RawRow>> {
-    if let Ok(rows) = query_udp_table_owner_module(family) {
+fn query_udp_table(family: u32, scratch: &mut Vec<u8>) -> anyhow::Result<Vec<RawRow>> {
+    if let Ok(rows) = query_udp_table_owner_module(family, scratch) {
         return Ok(rows);
     }
     query_udp_table_owner_pid(family)
 }
 
-fn query_udp_table_owner_module(family: u32) -> anyhow::Result<Vec<RawRow>> {
+fn query_udp_table_owner_module(family: u32, scratch: &mut Vec<u8>) -> anyhow::Result<Vec<RawRow>> {
     unsafe {
         let mut size: u32 = 0;
         GetExtendedUdpTable(None, &mut size, false, family, UDP_TABLE_OWNER_MODULE, 0);
@@ -517,7 +518,7 @@ fn query_udp_table_owner_module(family: u32) -> anyhow::Result<Vec<RawRow>> {
                     remote: None,
                     owning_pid: r.dwOwningPid,
                     tcp_state: TcpConnState::Unknown,
-                    service_name: resolve_udp_v4_service(r),
+                    service_name: resolve_udp_v4_service(r, scratch),
                 })
                 .collect())
         } else {
@@ -533,7 +534,7 @@ fn query_udp_table_owner_module(family: u32) -> anyhow::Result<Vec<RawRow>> {
                     remote: None,
                     owning_pid: r.dwOwningPid,
                     tcp_state: TcpConnState::Unknown,
-                    service_name: resolve_udp_v6_service(r),
+                    service_name: resolve_udp_v6_service(r, scratch),
                 })
                 .collect())
         }

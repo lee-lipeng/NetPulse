@@ -428,6 +428,10 @@ pub struct Snapshot {
     pub total_up_rate: u64,
     pub session_total_down: u64,
     pub session_total_up: u64,
+    /// 全局近 60 秒真实物理出口下行速率序列（由后端维护，窗口隐藏期间也不断档）。
+    pub global_down_history: Vec<u64>,
+    /// 全局近 60 秒真实物理出口上行速率序列。
+    pub global_up_history: Vec<u64>,
     pub paused: bool,
 }
 
@@ -445,6 +449,8 @@ impl Default for Snapshot {
             total_up_rate: 0,
             session_total_down: 0,
             session_total_up: 0,
+            global_down_history: vec![0; GLOBAL_HISTORY_LEN],
+            global_up_history: vec![0; GLOBAL_HISTORY_LEN],
             paused: false,
         }
     }
@@ -543,6 +549,10 @@ pub enum Command {
         local: SocketAddr,
         remote: SocketAddr,
     },
+    /// 异步持久化用户偏好设置（复用后端 SQLite 连接，避免 UI 线程重复建连阻塞）。
+    SaveSettings(AppSettings),
+    /// 通知后端主窗口可见状态（隐藏到托盘时跳过构建 UI 明细并按需静默唤醒）。
+    SetUiVisible(bool),
     /// 优雅退出并持久化所有数据。
     Shutdown,
 }

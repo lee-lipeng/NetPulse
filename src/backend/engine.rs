@@ -167,9 +167,8 @@ pub fn run_engine(shared: Arc<Shared>, handle: Arc<EngineHandle>) {
             }
         };
 
-        let mut packet = packet.into_owned();
-        let _ = packet.recalculate_checksums(ChecksumFlags::new());
-
+        // WinDivert 官方保证：未修改的 WinDivertRecv 数据包可直接原样重注入，
+        // 无需每包 into_owned() 堆拷贝与软件校验和重算；仅在限速排队时按需克隆。
         if shared.paused.load(Ordering::Relaxed) {
             let _ = divert.send(&packet);
             continue;
@@ -253,10 +252,10 @@ pub fn run_loopback_sniffer(shared: Arc<Shared>) {
     tracing::info!("loopback read-only sniffer exiting");
 }
 
-fn handle_packet(
+fn handle_packet<'a>(
     divert: &WinDivert<NetworkLayer>,
     shared: &Shared,
-    packet: WinDivertPacket<'static, NetworkLayer>,
+    packet: WinDivertPacket<'a, NetworkLayer>,
 ) {
     let outbound = packet.address.outbound();
     let if_idx = packet.address.interface_index();
@@ -296,15 +295,21 @@ fn handle_packet(
             (None, None, Vec::new(), None)
         };
 
-    // 单连接强制断连短时黑名单：直接丢弃已踢断 5 元组的残留包
-    if let Some((proto, local, remote)) = flow_tuple {
+    // 单连接强制断连短时黑名单：快路径原子判空，常规流量零锁开销
+    if shared.has_killed_flows.load(Ordering::Acquire)
+        && let Some((proto, local, remote)) = flow_tuple
+    {
         let mut killed = shared.killed_flows.lock().unwrap();
         if !killed.is_empty() {
             let now = Instant::now();
             killed.retain(|_, exp| *exp > now);
-            if killed.contains_key(&FlowKey::new(proto, local, remote)) {
+            if killed.is_empty() {
+                shared.has_killed_flows.store(false, Ordering::Release);
+            } else if killed.contains_key(&FlowKey::new(proto, local, remote)) {
                 return;
             }
+        } else {
+            shared.has_killed_flows.store(false, Ordering::Release);
         }
     }
 
@@ -336,10 +341,14 @@ fn handle_packet(
         None => (0, None),
     };
 
-    let control = exe_opt
-        .as_deref()
-        .filter(|e| is_controllable(e))
-        .and_then(|e| shared.effective_controls.lock().unwrap().get(e).copied());
+    let control = if shared.has_active_controls.load(Ordering::Acquire) {
+        exe_opt
+            .as_deref()
+            .filter(|e| is_controllable(e))
+            .and_then(|e| shared.effective_controls.lock().unwrap().get(e).copied())
+    } else {
+        None
+    };
 
     match control {
         None => send_and_record(
@@ -413,13 +422,15 @@ fn handle_packet(
                     {
                         bucket.queued_bytes += plen;
                         bucket.queue.push_back(QueuedPacket {
-                            packet,
+                            packet: packet.into_owned(),
                             pid,
                             if_idx,
                             flow_tuple,
                             tcp_meta,
                             inspect,
                         });
+                        drop(buckets);
+                        shared.notify_drainer();
                     } else {
                         // 队列已满：丢弃以触发 TCP 拥塞回退
                     }
@@ -463,7 +474,7 @@ type DrainedPacketRecord = (
     Option<PacketInspect>,
 );
 
-/// 定时补桶与排队包重注入线程。
+/// 定时补桶与排队包重注入线程（无排队包时彻底休眠于 Condvar，零 CPU 空转唤醒）。
 pub fn run_drainer(shared: Arc<Shared>, handle: Arc<EngineHandle>) {
     let divert = &handle.0;
     tracing::info!("drainer thread started");
@@ -473,6 +484,7 @@ pub fn run_drainer(shared: Arc<Shared>, handle: Arc<EngineHandle>) {
         let paused = shared.paused.load(Ordering::Relaxed);
         let mut to_send: Vec<WinDivertPacket<'static, NetworkLayer>> = Vec::new();
         let mut to_record: Vec<DrainedPacketRecord> = Vec::new();
+        let mut has_remaining = false;
 
         {
             let mut buckets = shared.buckets.lock().unwrap();
@@ -485,6 +497,9 @@ pub fn run_drainer(shared: Arc<Shared>, handle: Arc<EngineHandle>) {
                 }
             } else {
                 for ((exe, dir), bucket) in buckets.iter_mut() {
+                    if bucket.queue.is_empty() {
+                        continue;
+                    }
                     bucket.tb.refill(now);
                     while let Some(front) = bucket.queue.front() {
                         let plen = front.packet.data.len();
@@ -510,6 +525,9 @@ pub fn run_drainer(shared: Arc<Shared>, handle: Arc<EngineHandle>) {
                             break;
                         }
                     }
+                    if !bucket.queue.is_empty() {
+                        has_remaining = true;
+                    }
                 }
             }
         }
@@ -524,7 +542,11 @@ pub fn run_drainer(shared: Arc<Shared>, handle: Arc<EngineHandle>) {
             }
         }
 
-        std::thread::sleep(DRAIN_INTERVAL);
+        if has_remaining {
+            std::thread::sleep(DRAIN_INTERVAL);
+        } else {
+            shared.wait_drainer();
+        }
     }
 
     tracing::info!("drainer thread exiting");

@@ -10,8 +10,8 @@ pub mod settings_modal;
 pub mod theme;
 pub mod window_chrome;
 
-use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -21,18 +21,11 @@ use tray_icon::TrayIcon;
 use crate::elevation;
 use crate::i18n::{self, Lang, tr, trf};
 use crate::single_instance;
-use crate::storage::db::TrafficDb;
 use crate::tray::{self, TrayAction, TrayMenuState};
-use crate::types::{
-    AppRule, AppSettings, CaptureMode, Command, GLOBAL_HISTORY_LEN, HistoryReport, Snapshot,
-};
-use crate::ui::history_view::{
-    DEFAULT_HISTORY_COL_WEIGHTS, HistoryAction, HistoryViewState, show_history_view,
-};
+use crate::types::{AppRule, AppSettings, CaptureMode, Command, HistoryReport, Snapshot};
+use crate::ui::history_view::{HistoryAction, HistoryViewState, show_history_view};
 use crate::ui::icons::IconCache;
-use crate::ui::monitor_view::{
-    DEFAULT_MONITOR_COL_WEIGHTS, MonitorAction, MonitorViewState, show_monitor_view,
-};
+use crate::ui::monitor_view::{MonitorAction, MonitorViewState, show_monitor_view};
 use crate::ui::rule_modal::{RuleModalOutcome, RuleModalState};
 use crate::ui::settings_modal::{
     BlockConfirmModal, BlockConfirmOutcome, SettingsModal, UpdateUiAction,
@@ -56,7 +49,6 @@ enum ActiveTab {
 }
 
 pub struct NetPulseApp {
-    db_path: PathBuf,
     settings: AppSettings,
     palette: Palette,
     active_tab: ActiveTab,
@@ -68,14 +60,15 @@ pub struct NetPulseApp {
     tray: Option<TrayIcon>,
     tray_rx: Receiver<TrayAction>,
     last_tray_state: Option<TrayMenuState>,
+    last_tray_tooltip: String,
 
     icon_cache: IconCache,
     rounded_corners_applied: bool,
 
     last_snapshot: Snapshot,
+    snapshot_gen: u64,
+    history_gen: u64,
     last_inspected_exe: Option<String>,
-    global_down_hist: VecDeque<u64>,
-    global_up_hist: VecDeque<u64>,
 
     monitor_state: MonitorViewState,
     history_state: HistoryViewState,
@@ -91,6 +84,7 @@ pub struct NetPulseApp {
 
     start_hidden_pending: bool,
     hidden_to_tray: bool,
+    trim_generation: Arc<AtomicU64>,
     was_minimized: bool,
     exiting: bool,
     shutdown_sent: bool,
@@ -100,16 +94,17 @@ impl NetPulseApp {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         cc: &eframe::CreationContext<'_>,
-        db_path: PathBuf,
         settings: AppSettings,
         initial_mode: CaptureMode,
         snapshot_rx: Receiver<Snapshot>,
         history_rx: Receiver<HistoryReport>,
         cmd_tx: Sender<Command>,
+        ui_ctx_slot: Arc<Mutex<Option<egui::Context>>>,
         start_hidden: bool,
     ) -> Self {
         i18n::font::install_system_fonts(&cc.egui_ctx);
         let palette = apply_theme(&cc.egui_ctx, settings.dark_mode);
+        *ui_ctx_slot.lock().unwrap() = Some(cc.egui_ctx.clone());
 
         let (tray_tx, tray_rx) = unbounded::<TrayAction>();
         let tray = tray::create_tray(&cc.egui_ctx, tray_tx.clone());
@@ -125,31 +120,28 @@ impl NetPulseApp {
             ..Default::default()
         };
 
-        let mut global_down_hist = VecDeque::with_capacity(GLOBAL_HISTORY_LEN);
-        let mut global_up_hist = VecDeque::with_capacity(GLOBAL_HISTORY_LEN);
-        for _ in 0..GLOBAL_HISTORY_LEN {
-            global_down_hist.push_back(0);
-            global_up_hist.push_back(0);
+        let mut monitor_state = MonitorViewState::default();
+        if let Some(w) = settings
+            .monitor_col_weights
+            .filter(|w| w.iter().all(|v| v.is_finite() && *v > 0.01))
+        {
+            monitor_state.col_weights = w;
         }
 
-        let monitor_state = MonitorViewState {
-            col_weights: settings
-                .monitor_col_weights
-                .filter(|w| w.iter().all(|v| v.is_finite() && *v > 0.01))
-                .unwrap_or(DEFAULT_MONITOR_COL_WEIGHTS),
-            ..Default::default()
-        };
+        let mut history_state = HistoryViewState::default();
+        if let Some(w) = settings
+            .history_col_weights
+            .filter(|w| w.iter().all(|v| v.is_finite() && *v > 0.01))
+        {
+            history_state.col_weights = w;
+        }
 
-        let history_state = HistoryViewState {
-            col_weights: settings
-                .history_col_weights
-                .filter(|w| w.iter().all(|v| v.is_finite() && *v > 0.01))
-                .unwrap_or(DEFAULT_HISTORY_COL_WEIGHTS),
-            ..Default::default()
-        };
+        let trim_generation = Arc::new(AtomicU64::new(0));
+        if start_hidden && tray.is_some() {
+            schedule_working_set_trim(&trim_generation);
+        }
 
         Self {
-            db_path,
             settings,
             palette,
             active_tab: ActiveTab::Monitor,
@@ -159,12 +151,13 @@ impl NetPulseApp {
             tray,
             tray_rx,
             last_tray_state: None,
+            last_tray_tooltip: String::new(),
             icon_cache: IconCache::default(),
             rounded_corners_applied: false,
             last_snapshot: initial_snap,
+            snapshot_gen: 0,
+            history_gen: 0,
             last_inspected_exe: None,
-            global_down_hist,
-            global_up_hist,
             monitor_state,
             history_state,
             rule_modal: None,
@@ -177,7 +170,8 @@ impl NetPulseApp {
             dismissed_update_tag: None,
             update_launch_error: None,
             start_hidden_pending: start_hidden,
-            hidden_to_tray: false,
+            hidden_to_tray: start_hidden,
+            trim_generation,
             was_minimized: start_hidden,
             exiting: false,
             shutdown_sent: false,
@@ -185,11 +179,9 @@ impl NetPulseApp {
     }
 
     fn persist_settings(&self) {
-        if let Ok(db) = TrafficDb::open(&self.db_path)
-            && let Err(e) = db.save_settings(&self.settings)
-        {
-            tracing::warn!("save_settings failed: {e}");
-        }
+        let _ = self
+            .cmd_tx
+            .send(Command::SaveSettings(self.settings.clone()));
     }
 
     fn send_shutdown(&mut self) {
@@ -203,14 +195,35 @@ impl NetPulseApp {
         if self.tray.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.hidden_to_tray = true;
+            let _ = self.cmd_tx.send(Command::SetUiVisible(false));
+
+            // 隐藏到托盘时主动释放可重建的界面视图缓存与冷门图标纹理
+            self.last_snapshot.processes.clear();
+            self.last_snapshot.adapters.clear();
+            self.monitor_state.clear_cache();
+            self.history_state.clear_cache();
+            if self.active_tab != ActiveTab::History {
+                self.history_state.report = HistoryReport::default();
+            }
+            self.icon_cache.trim_to_recent(48);
+
+            // 独立后台延时触发一次工作集整理，不依赖隐藏窗口的 WM_PAINT 重绘
+            schedule_working_set_trim(&self.trim_generation);
         }
     }
 
     fn show_window(&mut self, ctx: &egui::Context) {
+        self.hidden_to_tray = false;
+        self.trim_generation.fetch_add(1, Ordering::AcqRel);
+        let _ = self.cmd_tx.send(Command::SetUiVisible(true));
+        if self.active_tab == ActiveTab::History && self.history_state.report.range.is_none() {
+            let _ = self
+                .cmd_tx
+                .send(Command::QueryHistory(self.history_state.range));
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-        self.hidden_to_tray = false;
     }
 
     fn quit_app(&mut self, ctx: &egui::Context) {
@@ -246,7 +259,10 @@ impl NetPulseApp {
             return;
         };
         let tip = tray::format_tooltip(&self.last_snapshot);
-        let _ = tray.set_tooltip(Some(tip));
+        if tip != self.last_tray_tooltip {
+            let _ = tray.set_tooltip(Some(&tip));
+            self.last_tray_tooltip = tip;
+        }
 
         let next_state = TrayMenuState::from_snapshot(&self.last_snapshot, Lang::current().id());
         if self.last_tray_state.as_ref() != Some(&next_state) {
@@ -715,21 +731,15 @@ impl eframe::App for NetPulseApp {
 
         let mut got_snap = false;
         for snap in self.snapshot_rx.try_iter() {
-            self.global_down_hist.push_back(snap.total_down_rate);
-            while self.global_down_hist.len() > GLOBAL_HISTORY_LEN {
-                self.global_down_hist.pop_front();
-            }
-            self.global_up_hist.push_back(snap.total_up_rate);
-            while self.global_up_hist.len() > GLOBAL_HISTORY_LEN {
-                self.global_up_hist.pop_front();
-            }
             self.last_snapshot = snap;
+            self.snapshot_gen = self.snapshot_gen.wrapping_add(1);
             got_snap = true;
         }
 
         for report in self.history_rx.try_iter() {
             if report.range.is_none() || report.range == Some(self.history_state.range) {
                 self.history_state.report = report;
+                self.history_gen = self.history_gen.wrapping_add(1);
             }
         }
 
@@ -770,8 +780,6 @@ impl eframe::App for NetPulseApp {
                 self.send_shutdown();
             }
         }
-
-        ctx.request_repaint_after(Duration::from_millis(500));
     }
 
     fn persist_egui_memory(&self) -> bool {
@@ -799,8 +807,7 @@ impl eframe::App for NetPulseApp {
                         ui,
                         &mut self.monitor_state,
                         &self.last_snapshot,
-                        &self.global_down_hist,
-                        &self.global_up_hist,
+                        self.snapshot_gen,
                         &self.settings.pinned_apps,
                         self.settings.show_unattributed,
                         &mut self.icon_cache,
@@ -877,9 +884,13 @@ impl eframe::App for NetPulseApp {
                         let _ = self.cmd_tx.send(Command::InspectProcess(None));
                         self.last_inspected_exe = None;
                     }
-                    if let Some(act) =
-                        show_history_view(ui, &mut self.history_state, &mut self.icon_cache, &p)
-                    {
+                    if let Some(act) = show_history_view(
+                        ui,
+                        &mut self.history_state,
+                        self.history_gen,
+                        &mut self.icon_cache,
+                        &p,
+                    ) {
                         match act {
                             HistoryAction::QueryRange(range) => {
                                 let _ = self.cmd_tx.send(Command::QueryHistory(range));
@@ -966,3 +977,37 @@ impl Drop for NetPulseApp {
         self.send_shutdown();
     }
 }
+
+fn schedule_working_set_trim(generation: &Arc<AtomicU64>) {
+    let expected = generation.fetch_add(1, Ordering::AcqRel) + 1;
+    let gen_ref = Arc::clone(generation);
+    let _ = std::thread::Builder::new()
+        .name("netpulse-ws-trim".into())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_millis(700));
+            if gen_ref.load(Ordering::Acquire) == expected {
+                trim_process_working_set();
+            }
+        });
+}
+
+/// 窗口隐藏到托盘后请求 Windows 整理进程工作集，释放图形驱动初始化页与闲置冷页。
+#[cfg(windows)]
+fn trim_process_working_set() {
+    use windows::Win32::System::Memory::{
+        SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
+    };
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    unsafe {
+        let _ = SetProcessWorkingSetSizeEx(
+            GetCurrentProcess(),
+            usize::MAX,
+            usize::MAX,
+            SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn trim_process_working_set() {}

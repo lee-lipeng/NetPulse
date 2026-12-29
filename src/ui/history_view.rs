@@ -8,7 +8,7 @@ use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Pos2, Rect, RichT
 
 use crate::backend::app_meta::friendly_app_title;
 use crate::backend::sockets::{SYSTEM_EXE, UNKNOWN_EXE, is_controllable};
-use crate::i18n::{tr, trf};
+use crate::i18n::{Lang, tr, trf};
 use crate::types::{HistoryRange, HistoryReport};
 use crate::ui::charts::draw_history_bar_chart;
 use crate::ui::columns::{compute_column_spans, draw_column_resizers, span_rect};
@@ -28,6 +28,21 @@ pub enum HistorySort {
     Up,
 }
 
+#[derive(PartialEq, Eq)]
+struct HistoryCacheKey {
+    history_gen: u64,
+    group_by_app: bool,
+    sort: HistorySort,
+    sort_desc: bool,
+    lang_id: &'static str,
+}
+
+struct HistoryRankCache {
+    key: HistoryCacheKey,
+    ranked: Vec<RankedApp>,
+    top_consumer: Option<(String, String, String)>,
+}
+
 pub struct HistoryViewState {
     pub range: HistoryRange,
     pub sort: HistorySort,
@@ -36,6 +51,7 @@ pub struct HistoryViewState {
     pub report: HistoryReport,
     pub confirm_clear: bool,
     pub col_weights: [f32; 7],
+    rank_cache: Option<HistoryRankCache>,
 }
 
 impl Default for HistoryViewState {
@@ -48,7 +64,14 @@ impl Default for HistoryViewState {
             report: HistoryReport::default(),
             confirm_clear: false,
             col_weights: DEFAULT_HISTORY_COL_WEIGHTS,
+            rank_cache: None,
         }
+    }
+}
+
+impl HistoryViewState {
+    pub fn clear_cache(&mut self) {
+        self.rank_cache = None;
     }
 }
 
@@ -61,6 +84,7 @@ pub enum HistoryAction {
 
 struct RankedApp {
     title: String,
+    title_lower: String,
     subtitle: String,
     primary_exe: String,
     down_bytes: u64,
@@ -96,6 +120,7 @@ impl HistoryColLayout {
 pub fn show_history_view(
     ui: &mut egui::Ui,
     state: &mut HistoryViewState,
+    history_gen: u64,
     icons: &mut IconCache,
     p: &Palette,
 ) -> Option<HistoryAction> {
@@ -189,23 +214,58 @@ pub fn show_history_view(
         });
     full_hairline(ui, p.border);
 
-    let mut ranked = build_ranked_apps(&state.report, state.group_by_app);
     let grand_total = state.report.total_bytes();
     let total_f = grand_total.max(1) as f64;
     let down_pct = format!("{:.1}", (state.report.total_down as f64 / total_f) * 100.0);
     let up_pct = format!("{:.1}", (state.report.total_up as f64 / total_f) * 100.0);
 
-    let top_consumer = ranked
-        .iter()
-        .max_by_key(|a| a.total_bytes())
-        .map(|a| {
-            let pct = (a.total_bytes() as f64 / total_f) * 100.0;
-            (
-                a.primary_exe.clone(),
-                a.title.clone(),
-                format!("{} ({:.1}%)", format_bytes(a.total_bytes()), pct),
-            )
+    let ensure_rank_cache = |state: &mut HistoryViewState| {
+        let cur_key = HistoryCacheKey {
+            history_gen,
+            group_by_app: state.group_by_app,
+            sort: state.sort,
+            sort_desc: state.sort_desc,
+            lang_id: Lang::current().id(),
+        };
+        if state.rank_cache.as_ref().is_some_and(|c| c.key == cur_key) {
+            return;
+        }
+        let mut ranked = build_ranked_apps(&state.report, state.group_by_app);
+        let top_consumer = ranked
+            .iter()
+            .max_by_key(|a| a.total_bytes())
+            .map(|a| {
+                let pct = (a.total_bytes() as f64 / total_f) * 100.0;
+                (
+                    a.primary_exe.clone(),
+                    a.title.clone(),
+                    format!("{} ({:.1}%)", format_bytes(a.total_bytes()), pct),
+                )
+            });
+        let sort = state.sort;
+        let sort_desc = state.sort_desc;
+        ranked.sort_by(|a, b| {
+            let ord = match sort {
+                HistorySort::Name => a.title_lower.cmp(&b.title_lower),
+                HistorySort::Total => a.total_bytes().cmp(&b.total_bytes()),
+                HistorySort::Down => a.down_bytes.cmp(&b.down_bytes),
+                HistorySort::Up => a.up_bytes.cmp(&b.up_bytes),
+            };
+            if sort_desc { ord.reverse() } else { ord }.then_with(|| a.title_lower.cmp(&b.title_lower))
         });
+        state.rank_cache = Some(HistoryRankCache {
+            key: cur_key,
+            ranked,
+            top_consumer,
+        });
+    };
+    ensure_rank_cache(state);
+
+    let ranked_len = state.rank_cache.as_ref().map_or(0, |c| c.ranked.len());
+    let top_consumer = state
+        .rank_cache
+        .as_ref()
+        .and_then(|c| c.top_consumer.clone());
 
     // 2. 4 列无边框统一 KPI 指标带（竖向 1px 极细发丝线分隔，零冗余卡片套壳）
     let kpi_resp = egui::Frame::NONE
@@ -218,7 +278,7 @@ pub fn show_history_view(
                     &mut cols[0],
                     tr!(HistoryKpiTotal),
                     &format_bytes(grand_total),
-                    &trf!(HistoryKpiAppsCount, count = ranked.len()),
+                    &trf!(HistoryKpiAppsCount, count = ranked_len),
                     p.text_primary,
                     0.0,
                     p,
@@ -291,21 +351,6 @@ pub fn show_history_view(
     full_hairline(ui, p.border);
 
     // 4. 齐边程序流量排行表
-    ranked.sort_by(|a, b| {
-        let ord = match state.sort {
-            HistorySort::Name => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
-            HistorySort::Total => a.total_bytes().cmp(&b.total_bytes()),
-            HistorySort::Down => a.down_bytes.cmp(&b.down_bytes),
-            HistorySort::Up => a.up_bytes.cmp(&b.up_bytes),
-        };
-        if state.sort_desc {
-            ord.reverse()
-        } else {
-            ord
-        }
-        .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-    });
-
     egui::Frame::NONE
         .fill(p.bg_table_header)
         .inner_margin(egui::Margin::symmetric(20, 7))
@@ -415,6 +460,13 @@ pub fn show_history_view(
 
     full_hairline(ui, p.border);
 
+    ensure_rank_cache(state);
+    let ranked = &state
+        .rank_cache
+        .as_ref()
+        .expect("history rank cache populated")
+        .ranked;
+
     if ranked.is_empty() {
         ui.centered_and_justified(|ui| {
             ui.label(RichText::new(tr!(HistoryEmpty)).color(p.text_muted));
@@ -424,15 +476,18 @@ pub fn show_history_view(
 
     let popup_open = egui::Popup::is_any_open(ui.ctx());
     let scroll_h = ui.available_height().max(90.0);
+    let col_weights = state.col_weights;
+    // 等高虚拟滚动（每行 42px + 1px 底线 = 43px），仅渲染视口内可见行并按需加载对应图标
     egui::ScrollArea::vertical()
         .id_salt("geist_history_rank_list")
         .vscroll(!popup_open)
         .max_height(scroll_h)
         .auto_shrink([false, false])
-        .show(ui, |ui| {
+        .show_rows(ui, 43.0, ranked.len(), |ui, row_range| {
             ui.spacing_mut().item_spacing.y = 0.0;
 
-            for (idx, item) in ranked.iter().enumerate() {
+            for idx in row_range {
+                let item = &ranked[idx];
                 let (row_rect, row_sense) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), 42.0), Sense::hover());
                 let hovered = !popup_open
@@ -441,7 +496,7 @@ pub fn show_history_view(
                     ui.painter().rect_filled(row_rect, 0.0, p.bg_hover);
                 }
 
-                let c = HistoryColLayout::compute(row_rect, &state.col_weights);
+                let c = HistoryColLayout::compute(row_rect, &col_weights);
                 let share = (item.total_bytes() as f64 / total_f) as f32;
 
                 // Col 0: 极简序号（前三名加粗墨色，去掉冗余彩色方块）
@@ -594,9 +649,11 @@ fn build_ranked_apps(report: &HistoryReport, group_by_app: bool) -> Vec<RankedAp
             .iter()
             .map(|r| {
                 let title = friendly_app_title(&r.exe_path);
+                let title_lower = title.to_lowercase();
                 let subtitle = compact_exe_subtitle(&r.exe_path, &title);
                 RankedApp {
                     title,
+                    title_lower,
                     subtitle,
                     primary_exe: r.exe_path.clone(),
                     down_bytes: r.down_bytes,
@@ -623,6 +680,7 @@ fn build_ranked_apps(report: &HistoryReport, group_by_app: bool) -> Vec<RankedAp
             list.sort_by_key(|b| std::cmp::Reverse(b.2 + b.3));
             let primary_exe = list[0].0.to_string();
             let title = list[0].1.clone();
+            let title_lower = title.to_lowercase();
             let down_bytes: u64 = list.iter().map(|x| x.2).sum();
             let up_bytes: u64 = list.iter().map(|x| x.3).sum();
             let instance_count = list.len();
@@ -633,6 +691,7 @@ fn build_ranked_apps(report: &HistoryReport, group_by_app: bool) -> Vec<RankedAp
             };
             RankedApp {
                 title,
+                title_lower,
                 subtitle,
                 primary_exe,
                 down_bytes,

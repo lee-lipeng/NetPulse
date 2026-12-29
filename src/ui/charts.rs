@@ -5,8 +5,6 @@
 //!   2. 底部详情面板单程序微波形（`draw_mini_sparkline`）
 //!   3. 历史分析页时间分布双色堆叠柱状图（`draw_history_bar_chart`）
 
-use std::collections::VecDeque;
-
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 
 use crate::i18n::tr;
@@ -17,8 +15,8 @@ use crate::units::{format_bytes, format_rate};
 /// 实时监控顶部 Hero 脉搏波形（无外框，极细参考线 + 柔和单调样条 + 实时末端脉冲点 + 悬浮读数）。
 pub fn draw_hero_pulse_chart(
     ui: &mut egui::Ui,
-    down_series: &VecDeque<u64>,
-    up_series: &VecDeque<u64>,
+    down_series: &[u64],
+    up_series: &[u64],
     height: f32,
     p: &Palette,
 ) {
@@ -44,11 +42,9 @@ pub fn draw_hero_pulse_chart(
         );
     }
 
-    let down_vec: Vec<u64> = down_series.iter().copied().collect();
-    let up_vec: Vec<u64> = up_series.iter().copied().collect();
-    let peak = down_vec
+    let peak = down_series
         .iter()
-        .chain(up_vec.iter())
+        .chain(up_series.iter())
         .copied()
         .max()
         .unwrap_or(0);
@@ -76,13 +72,21 @@ pub fn draw_hero_pulse_chart(
     );
 
     // 上传曲线（纤细清晰）+ 下载主曲线（平滑渐变面积 + 末端实时圆点）
-    if up_vec.iter().any(|&v| v > 0) {
-        draw_smooth_area_curve(&painter, plot_rect, &up_vec, y_max, p.up, Color32::TRANSPARENT, 1.25);
+    if up_series.iter().any(|&v| v > 0) {
+        draw_smooth_area_curve(
+            &painter,
+            plot_rect,
+            up_series,
+            y_max,
+            p.up,
+            Color32::TRANSPARENT,
+            1.25,
+        );
     }
     let last_pt = draw_smooth_area_curve(
         &painter,
         plot_rect,
-        &down_vec,
+        down_series,
         y_max,
         p.down,
         p.down_fill,
@@ -95,7 +99,7 @@ pub fn draw_hero_pulse_chart(
 
     // 悬停垂直准星 + 精确读数浮签
     if let Some(hover) = response.hover_pos() {
-        let n = down_vec.len().max(up_vec.len());
+        let n = down_series.len().max(up_series.len());
         if plot_rect.contains(hover) && n >= 2 {
             let rel = ((hover.x - plot_rect.left()) / plot_rect.width()).clamp(0.0, 1.0);
             let idx = (rel * (n - 1) as f32).round() as usize;
@@ -104,8 +108,8 @@ pub fn draw_hero_pulse_chart(
                 [Pos2::new(x, plot_rect.top()), Pos2::new(x, plot_rect.bottom())],
                 Stroke::new(1.0, p.border),
             );
-            let d = sample_tail_aligned(&down_vec, n, idx);
-            let u = sample_tail_aligned(&up_vec, n, idx);
+            let d = sample_tail_aligned(down_series, n, idx);
+            let u = sample_tail_aligned(up_series, n, idx);
             let dy = value_to_y(plot_rect, d as f32, y_max as f32);
             painter.circle_filled(Pos2::new(x, dy), 3.0, p.down);
 
@@ -342,28 +346,44 @@ fn draw_smooth_area_curve(
         return None;
     }
 
-    let mut vals = vec![0.0f32; n];
-    for i in 0..n {
-        let cur = series[i] as f32;
-        let prev = if i > 0 { series[i - 1] as f32 } else { cur };
-        let next = if i + 1 < n { series[i + 1] as f32 } else { cur };
-        vals[i] = if cur == 0.0 && prev == 0.0 && next == 0.0 {
-            0.0
-        } else {
-            0.22 * prev + 0.56 * cur + 0.22 * next
-        };
-    }
-
     let denom = (n - 1) as f32;
     let y_max_f = y_max.max(1) as f32;
-    let mut xs = Vec::with_capacity(n);
-    let mut ys = Vec::with_capacity(n);
-    for (i, &v) in vals.iter().enumerate() {
-        xs.push(rect.left() + (i as f32 / denom) * rect.width());
-        ys.push(value_to_y(rect, v, y_max_f));
-    }
 
-    let pts = monotone_cubic_points(&xs, &ys, rect.top(), rect.bottom(), 4);
+    // 常见 60 点实时序列走栈上数组零堆分配
+    const STACK_CAP: usize = 128;
+    let pts = if n <= STACK_CAP {
+        let mut xs = [0.0f32; STACK_CAP];
+        let mut ys = [0.0f32; STACK_CAP];
+        for i in 0..n {
+            let cur = series[i] as f32;
+            let prev = if i > 0 { series[i - 1] as f32 } else { cur };
+            let next = if i + 1 < n { series[i + 1] as f32 } else { cur };
+            let v = if cur == 0.0 && prev == 0.0 && next == 0.0 {
+                0.0
+            } else {
+                0.22 * prev + 0.56 * cur + 0.22 * next
+            };
+            xs[i] = rect.left() + (i as f32 / denom) * rect.width();
+            ys[i] = value_to_y(rect, v, y_max_f);
+        }
+        monotone_cubic_points(&xs[..n], &ys[..n], rect.top(), rect.bottom(), 4)
+    } else {
+        let mut xs = Vec::with_capacity(n);
+        let mut ys = Vec::with_capacity(n);
+        for i in 0..n {
+            let cur = series[i] as f32;
+            let prev = if i > 0 { series[i - 1] as f32 } else { cur };
+            let next = if i + 1 < n { series[i + 1] as f32 } else { cur };
+            let v = if cur == 0.0 && prev == 0.0 && next == 0.0 {
+                0.0
+            } else {
+                0.22 * prev + 0.56 * cur + 0.22 * next
+            };
+            xs.push(rect.left() + (i as f32 / denom) * rect.width());
+            ys.push(value_to_y(rect, v, y_max_f));
+        }
+        monotone_cubic_points(&xs, &ys, rect.top(), rect.bottom(), 4)
+    };
     if pts.len() < 2 {
         return None;
     }
@@ -372,6 +392,9 @@ fn draw_smooth_area_curve(
     if fill_color != Color32::TRANSPARENT {
         let mut mesh = egui::Mesh::default();
         let bottom_y = rect.bottom();
+        let segs = pts.len().saturating_sub(1);
+        mesh.vertices.reserve(segs * 4);
+        mesh.indices.reserve(segs * 6);
         for pair in pts.windows(2) {
             let (a, b) = (pair[0], pair[1]);
             let base = mesh.vertices.len() as u32;

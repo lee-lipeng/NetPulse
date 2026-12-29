@@ -42,11 +42,13 @@ fn main() -> eframe::Result {
     i18n::apply_language_setting(&settings.language);
 
     let (cmd_tx, cmd_rx) = unbounded::<Command>();
-    let backend = backend::start(db_path.clone(), cmd_rx).expect("failed to initialize backend");
+    let backend =
+        backend::start(db_path.clone(), cmd_rx, !start_hidden).expect("failed to initialize backend");
 
     let initial_mode = backend.mode.clone();
     let snapshot_rx = backend.snapshot_rx.clone();
     let history_rx = backend.history_rx.clone();
+    let ui_ctx_slot = backend.ui_ctx_slot.clone();
 
     let app_icon = eframe::egui::IconData {
         rgba: icon::rgba(),
@@ -72,12 +74,12 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             Ok(Box::new(ui::NetPulseApp::new(
                 cc,
-                db_path,
                 settings,
                 initial_mode,
                 snapshot_rx,
                 history_rx,
                 cmd_tx,
+                ui_ctx_slot,
                 start_hidden,
             )))
         }),
@@ -88,14 +90,50 @@ fn main() -> eframe::Result {
     result
 }
 
-/// 规避旧版 Intel 显卡驱动在 Vulkan 初始化阶段的崩溃，优先使用 DX12 与 GL。
+/// 规避旧版 Intel 显卡驱动在 Vulkan 初始化阶段的崩溃，优先使用 DX12 与 GL；
+/// 同时按轻量 2D 桌面工具特征收敛 GPU 选卡、子分配块与描述符堆，避免默认游戏级预分配吃掉数百 MB 内存。
 fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    use std::sync::Arc;
+
     use eframe::{egui_wgpu, wgpu};
 
+    const MIB: u64 = 1024 * 1024;
+
     let mut options = egui_wgpu::WgpuConfiguration::default();
+    // 单帧低延迟缓冲：减少交换链多余后备缓冲显存并降低输入延迟
+    options.surface.desired_maximum_frame_latency = Some(1);
+
     if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
         setup.instance_descriptor.backends =
             wgpu::Backends::from_env().unwrap_or(wgpu::Backends::DX12 | wgpu::Backends::GL);
+        // 沿用 HighPerformance 优先选用主显示/独立显卡，避免双显卡主机误选多年未更新的副核显旧驱动导致 DX12 崩溃
+        setup.power_preference =
+            wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::HighPerformance);
+        setup.device_descriptor = Arc::new(|adapter| {
+            let info = adapter.get_info();
+            tracing::info!(
+                "selected wgpu adapter: {} ({:?}, {:?})",
+                info.name,
+                info.backend,
+                info.device_type
+            );
+            let adapter_limits = adapter.limits();
+            let base_limits = wgpu::Limits::downlevel_webgl2_defaults();
+            wgpu::DeviceDescriptor {
+                label: Some("netpulse wgpu device"),
+                required_limits: wgpu::Limits {
+                    // 支持 4K/多屏与字形图集，同时将 DX12 CBV/SRV/UAV 描述符堆从默认 1_000_000 收敛到 4096
+                    max_texture_dimension_2d: adapter_limits.max_texture_dimension_2d.min(8192),
+                    max_non_sampler_bindings: adapter_limits.max_non_sampler_bindings.min(4096),
+                    ..base_limits
+                },
+                // 将 DX12 子分配器最小块从默认的 128 MiB / 64 MiB 降至 4 MiB / 4 MiB
+                memory_hints: wgpu::MemoryHints::Manual {
+                    suballocated_device_memory_block_size: (4 * MIB)..(16 * MIB),
+                },
+                ..Default::default()
+            }
+        });
     }
     options
 }

@@ -20,13 +20,14 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use chrono::{Local, NaiveDate};
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, unbounded};
+use eframe::egui;
 use windivert::prelude::*;
 
 use crate::storage::db::TrafficDb;
@@ -37,10 +38,38 @@ pub(crate) struct Shared {
     pub flows: Mutex<flows::FlowTable>,
     pub domains: Arc<Mutex<inspect::DomainCache>>,
     pub effective_controls: Mutex<HashMap<String, quota::EffectiveControl>>,
+    pub has_active_controls: AtomicBool,
     pub buckets: Mutex<HashMap<engine::BucketKey, engine::ShapedBucket>>,
     pub killed_flows: Mutex<HashMap<flows::FlowKey, Instant>>,
+    pub has_killed_flows: AtomicBool,
+    pub drainer_wake: (Mutex<bool>, Condvar),
+    pub ui_ctx: Arc<Mutex<Option<egui::Context>>>,
     pub running: Arc<AtomicBool>,
     pub paused: AtomicBool,
+}
+
+impl Shared {
+    pub fn notify_drainer(&self) {
+        let (lock, cv) = &self.drainer_wake;
+        let mut pending = lock.lock().unwrap();
+        *pending = true;
+        cv.notify_one();
+    }
+
+    pub fn wait_drainer(&self) {
+        let (lock, cv) = &self.drainer_wake;
+        let mut pending = lock.lock().unwrap();
+        while !*pending && self.running.load(Ordering::Relaxed) {
+            pending = cv.wait(pending).unwrap();
+        }
+        *pending = false;
+    }
+
+    pub fn wake_ui(&self) {
+        if let Some(ctx) = self.ui_ctx.lock().unwrap().as_ref() {
+            ctx.request_repaint();
+        }
+    }
 }
 
 /// 后端运行句柄。
@@ -48,6 +77,7 @@ pub struct Backend {
     pub mode: CaptureMode,
     pub snapshot_rx: Receiver<Snapshot>,
     pub history_rx: Receiver<HistoryReport>,
+    pub ui_ctx_slot: Arc<Mutex<Option<egui::Context>>>,
     aggregator: JoinHandle<()>,
     #[allow(dead_code)]
     workers: Vec<JoinHandle<()>>,
@@ -61,7 +91,11 @@ impl Backend {
 }
 
 /// 启动后端服务（若驱动打开失败自动进入降级只读模式，而不是让应用崩溃）。
-pub fn start(db_path: PathBuf, cmd_rx: Receiver<Command>) -> anyhow::Result<Backend> {
+pub fn start(
+    db_path: PathBuf,
+    cmd_rx: Receiver<Command>,
+    initial_ui_visible: bool,
+) -> anyhow::Result<Backend> {
     let mut db = TrafficDb::open(&db_path)?;
     let initial_rules = db.load_rules().unwrap_or_default();
 
@@ -76,13 +110,18 @@ pub fn start(db_path: PathBuf, cmd_rx: Receiver<Command>) -> anyhow::Result<Back
 
     let running = Arc::new(AtomicBool::new(true));
     let domains = Arc::new(Mutex::new(inspect::DomainCache::default()));
+    let ui_ctx_slot: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
 
     let shared = Arc::new(Shared {
         flows: Mutex::new(flows::FlowTable::new()),
         domains: domains.clone(),
         effective_controls: Mutex::new(HashMap::new()),
+        has_active_controls: AtomicBool::new(false),
         buckets: Mutex::new(HashMap::new()),
         killed_flows: Mutex::new(HashMap::new()),
+        has_killed_flows: AtomicBool::new(false),
+        drainer_wake: (Mutex::new(false), Condvar::new()),
+        ui_ctx: ui_ctx_slot.clone(),
         running: running.clone(),
         paused: AtomicBool::new(false),
     });
@@ -90,7 +129,9 @@ pub fn start(db_path: PathBuf, cmd_rx: Receiver<Command>) -> anyhow::Result<Back
     // 先加载网卡画像与已存连接
     shared.flows.lock().unwrap().bootstrap();
 
-    let (snapshot_tx, snapshot_rx) = unbounded::<Snapshot>();
+    // 有界最新值槽：防止隐藏/效率模式挂起时旧快照无限堆积
+    let (snapshot_tx, snapshot_rx) = bounded::<Snapshot>(1);
+    let snapshot_drain_rx = snapshot_rx.clone();
     let (history_tx, history_rx) = unbounded::<HistoryReport>();
 
     let mut workers = Vec::new();
@@ -135,7 +176,9 @@ pub fn start(db_path: PathBuf, cmd_rx: Receiver<Command>) -> anyhow::Result<Back
                 handle_for_agg,
                 cmd_rx,
                 snapshot_tx,
+                snapshot_drain_rx,
                 history_tx,
+                initial_ui_visible,
             )
         }
     })?;
@@ -144,6 +187,7 @@ pub fn start(db_path: PathBuf, cmd_rx: Receiver<Command>) -> anyhow::Result<Back
         mode,
         snapshot_rx,
         history_rx,
+        ui_ctx_slot,
         aggregator,
         workers,
     })
@@ -267,6 +311,42 @@ fn clear_buckets_for(shared: &Shared, exe_key: &str) {
         .retain(|(exe, _), _| exe != exe_key);
 }
 
+fn update_effective_controls(
+    shared: &Shared,
+    rules: &HashMap<String, AppRule>,
+    session_totals: &HashMap<String, u64>,
+    quota_cache: &QuotaCache,
+) -> HashMap<String, crate::types::QuotaStatus> {
+    let (statuses, eff) = quota::evaluate_controls(
+        rules,
+        session_totals,
+        &quota_cache.daily,
+        &quota_cache.weekly,
+        &quota_cache.monthly,
+    );
+    let mut guard = shared.effective_controls.lock().unwrap();
+    let active = !eff.is_empty();
+    *guard = eff;
+    shared.has_active_controls.store(active, Ordering::Release);
+    statuses
+}
+
+/// 覆盖式发布最新快照：若前端尚未消费旧快照（如隐藏在托盘或系统挂起），丢旧保新且永不阻塞。
+fn publish_snapshot(
+    tx: &Sender<Snapshot>,
+    drain_rx: &Receiver<Snapshot>,
+    snap: Snapshot,
+) -> bool {
+    match tx.try_send(snap) {
+        Ok(()) => true,
+        Err(TrySendError::Full(latest)) => {
+            let _ = drain_rx.try_recv();
+            !matches!(tx.try_send(latest), Err(TrySendError::Disconnected(_)))
+        }
+        Err(TrySendError::Disconnected(_)) => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_aggregator(
     shared: Arc<Shared>,
@@ -276,13 +356,16 @@ fn run_aggregator(
     engine_handle: Option<Arc<engine::EngineHandle>>,
     cmd_rx: Receiver<Command>,
     snapshot_tx: Sender<Snapshot>,
+    snapshot_drain_rx: Receiver<Snapshot>,
     history_tx: Sender<HistoryReport>,
+    initial_ui_visible: bool,
 ) {
     tracing::info!("aggregator thread started");
     let tick_1s = crossbeam_channel::tick(Duration::from_secs(1));
     let tick_table = crossbeam_channel::tick(Duration::from_secs(2));
     let tick_adapters = crossbeam_channel::tick(Duration::from_secs(5));
-    let tick_flush = crossbeam_channel::tick(Duration::from_secs(5));
+    // 将常驻 SQLite 事务刷盘周期调整为 15s（查历史和退出前仍会立即刷盘），显著降低后台磁盘写 I/O
+    let tick_flush = crossbeam_channel::tick(Duration::from_secs(15));
     let tick_prune = crossbeam_channel::tick(Duration::from_secs(3600));
 
     let mut pending_deltas: HashMap<String, (String, u64, u64)> = HashMap::new();
@@ -291,17 +374,12 @@ fn run_aggregator(
     let mut inspected_exe: Option<String> = None;
     let mut estats_tracker = estats::EstatsTracker::default();
     let mut tick_count: u64 = 0;
+    let mut ui_visible = initial_ui_visible;
+    let mut rules_version: u64 = 0;
+    let mut last_hidden_tray_key: Option<(u64, u64, bool, u64)> = None;
+    let mut last_hidden_wake = Instant::now() - Duration::from_secs(10);
 
-    {
-        let (_, eff) = quota::evaluate_controls(
-            &rules,
-            &session_totals,
-            &quota_cache.daily,
-            &quota_cache.weekly,
-            &quota_cache.monthly,
-        );
-        *shared.effective_controls.lock().unwrap() = eff;
-    }
+    let _ = update_effective_controls(&shared, &rules, &session_totals, &quota_cache);
 
     loop {
         crossbeam_channel::select! {
@@ -319,29 +397,17 @@ fn run_aggregator(
                             let _ = db.delete_rule(&key);
                             rules.remove(&key);
                         }
+                        rules_version = rules_version.wrapping_add(1);
                         clear_buckets_for(&shared, &key);
-                        let (_, eff) = quota::evaluate_controls(
-                            &rules,
-                            &session_totals,
-                            &quota_cache.daily,
-                            &quota_cache.weekly,
-                            &quota_cache.monthly,
-                        );
-                        *shared.effective_controls.lock().unwrap() = eff;
+                        let _ = update_effective_controls(&shared, &rules, &session_totals, &quota_cache);
                     }
                     Ok(Command::RemoveRule(path)) => {
                         let key = path.to_lowercase();
                         rules.remove(&key);
+                        rules_version = rules_version.wrapping_add(1);
                         let _ = db.delete_rule(&key);
                         clear_buckets_for(&shared, &key);
-                        let (_, eff) = quota::evaluate_controls(
-                            &rules,
-                            &session_totals,
-                            &quota_cache.daily,
-                            &quota_cache.weekly,
-                            &quota_cache.monthly,
-                        );
-                        *shared.effective_controls.lock().unwrap() = eff;
+                        let _ = update_effective_controls(&shared, &rules, &session_totals, &quota_cache);
                     }
                     Ok(Command::ToggleBlock { exe_path, blocked }) => {
                         let key = exe_path.to_lowercase();
@@ -358,32 +424,20 @@ fn run_aggregator(
                             rules.remove(&key);
                             let _ = db.delete_rule(&key);
                         }
+                        rules_version = rules_version.wrapping_add(1);
                         clear_buckets_for(&shared, &key);
-                        let (_, eff) = quota::evaluate_controls(
-                            &rules,
-                            &session_totals,
-                            &quota_cache.daily,
-                            &quota_cache.weekly,
-                            &quota_cache.monthly,
-                        );
-                        *shared.effective_controls.lock().unwrap() = eff;
+                        let _ = update_effective_controls(&shared, &rules, &session_totals, &quota_cache);
                     }
                     Ok(Command::ToggleRuleEnabled { exe_path, enabled }) => {
                         let key = exe_path.to_lowercase();
                         if let Some(rule) = rules.get_mut(&key) {
                             rule.enabled = enabled;
+                            rules_version = rules_version.wrapping_add(1);
                             let _ = db.save_rule(rule);
                             if !enabled {
                                 clear_buckets_for(&shared, &key);
                             }
-                            let (_, eff) = quota::evaluate_controls(
-                                &rules,
-                                &session_totals,
-                                &quota_cache.daily,
-                                &quota_cache.weekly,
-                                &quota_cache.monthly,
-                            );
-                            *shared.effective_controls.lock().unwrap() = eff;
+                            let _ = update_effective_controls(&shared, &rules, &session_totals, &quota_cache);
                         }
                     }
                     Ok(Command::ResetSessionStats) => {
@@ -392,12 +446,16 @@ fn run_aggregator(
                     }
                     Ok(Command::SetPaused(p)) => {
                         shared.paused.store(p, Ordering::Relaxed);
+                        if p {
+                            shared.notify_drainer();
+                        }
                     }
                     Ok(Command::QueryHistory(range)) => {
                         flush_pending(db, &mut pending_deltas);
                         match db.query_history(range, Local::now()) {
                             Ok(report) => {
                                 let _ = history_tx.send(report);
+                                shared.wake_ui();
                             }
                             Err(e) => tracing::warn!("query_history({range:?}) failed: {e}"),
                         }
@@ -414,10 +472,14 @@ fn run_aggregator(
                     }
                     Ok(Command::KillConnection { protocol, local, remote }) => {
                         // 1. 短时丢弃该 5 元组残留包
-                        shared.killed_flows.lock().unwrap().insert(
-                            flows::FlowKey::new(protocol, local, remote),
-                            Instant::now() + Duration::from_secs(3),
-                        );
+                        {
+                            let mut killed = shared.killed_flows.lock().unwrap();
+                            killed.insert(
+                                flows::FlowKey::new(protocol, local, remote),
+                                Instant::now() + Duration::from_secs(3),
+                            );
+                            shared.has_killed_flows.store(true, Ordering::Release);
+                        }
                         // 2. TCP 连接：尝试 SetTcpEntry + WinDivert 双向 RST
                         if protocol == sockets::IPPROTO_TCP {
                             let rst_ctx = shared
@@ -433,9 +495,54 @@ fn run_aggregator(
                         // 3. 立即从流表移除以便 UI 迅速反馈
                         shared.flows.lock().unwrap().remove_flow(protocol, local, remote);
                     }
+                    Ok(Command::SaveSettings(settings)) => {
+                        if let Err(e) = db.save_settings(&settings) {
+                            tracing::warn!("save_settings failed: {e}");
+                        }
+                    }
+                    Ok(Command::SetUiVisible(visible)) => {
+                        let was_hidden = !ui_visible;
+                        ui_visible = visible;
+                        if visible && was_hidden {
+                            // 窗口从托盘恢复显示时立即补发完整 UI 快照，无需等待下一次 1 Hz tick
+                            let estats_map = if let Some(ref exe) = inspected_exe {
+                                let conns = shared
+                                    .flows
+                                    .lock()
+                                    .unwrap()
+                                    .established_tcp_conns_for_exe(exe);
+                                estats_tracker.sample_connections(&conns)
+                            } else {
+                                HashMap::new()
+                            };
+                            let mut out = shared.flows.lock().unwrap().build_ui_view(&estats_map);
+                            fill_connection_domains(&shared, &mut out.processes, false);
+                            let quota_statuses = update_effective_controls(
+                                &shared,
+                                &rules,
+                                &out.session_totals,
+                                &quota_cache,
+                            );
+                            for (exe, status) in quota_statuses {
+                                if let Some(p) = out.processes.get_mut(&exe) {
+                                    p.quota_status = Some(status);
+                                }
+                            }
+                            let snap = build_snapshot(
+                                &mode,
+                                &rules,
+                                out,
+                                shared.paused.load(Ordering::Relaxed),
+                            );
+                            if publish_snapshot(&snapshot_tx, &snapshot_drain_rx, snap) {
+                                shared.wake_ui();
+                            }
+                        }
+                    }
                     Ok(Command::Shutdown) | Err(_) => {
                         tracing::info!("aggregator shutting down, flushing sqlite deltas");
                         shared.running.store(false, Ordering::Relaxed);
+                        shared.notify_drainer();
                         dns_etw::stop_dns_etw_session();
                         flush_pending(db, &mut pending_deltas);
                         break;
@@ -443,7 +550,7 @@ fn run_aggregator(
                 }
             }
             recv(tick_table) -> _ => {
-                let known = shared.flows.lock().unwrap().known_pids();
+                let known = shared.flows.lock().unwrap().known_pid_paths();
                 let snap = sockets::query_socket_tables(&known);
                 shared.flows.lock().unwrap().apply_socket_snapshot(snap);
             }
@@ -461,8 +568,10 @@ fn run_aggregator(
                 tick_count = tick_count.wrapping_add(1);
                 quota_cache.reload_if_day_changed(db);
 
-                // 按需对当前展开检查的单个程序采样 TCP EStats（完全在锁外执行）
-                let estats_map = if let Some(ref exe) = inspected_exe {
+                // 按需对当前展开检查的单个程序采样 TCP EStats（仅在窗口可见时执行）
+                let estats_map = if ui_visible
+                    && let Some(ref exe) = inspected_exe
+                {
                     let conns = shared
                         .flows
                         .lock()
@@ -473,26 +582,18 @@ fn run_aggregator(
                     HashMap::new()
                 };
 
-                let mut out = shared.flows.lock().unwrap().snapshot(&estats_map);
+                let mut out = shared
+                    .flows
+                    .lock()
+                    .unwrap()
+                    .snapshot_with_detail(&estats_map, ui_visible);
 
-                // 单独锁一次 DomainCache 补齐未通过 SNI/HTTP/SOCKS5 直接拿到的连接域名
-                {
-                    let mut doms = shared.domains.lock().unwrap();
-                    if tick_count.is_multiple_of(60) {
-                        doms.prune(Local::now().timestamp());
-                    }
-                    for ps in out.processes.values_mut() {
-                        for cn in &mut ps.connections {
-                            if cn.domain.is_none()
-                                && let Some(rem) = cn.remote
-                            {
-                                cn.domain = doms.lookup(cn.pid, rem.ip());
-                            }
-                        }
-                    }
+                let should_prune_domains = tick_count.is_multiple_of(60);
+                if ui_visible || should_prune_domains {
+                    fill_connection_domains(&shared, &mut out.processes, should_prune_domains);
                 }
 
-                for (exe, name, down, up) in out.deltas {
+                for (exe, name, down, up) in std::mem::take(&mut out.deltas) {
                     let e = pending_deltas
                         .entry(exe.clone())
                         .or_insert_with(|| (name.clone(), 0, 0));
@@ -502,50 +603,99 @@ fn run_aggregator(
                     quota_cache.add_delta(&exe, down.saturating_add(up));
                 }
 
-                session_totals.clear();
-                for (exe, proc_stats) in &out.processes {
-                    session_totals.insert(exe.clone(), proc_stats.session_total());
-                }
+                session_totals = std::mem::take(&mut out.session_totals);
+                let quota_statuses =
+                    update_effective_controls(&shared, &rules, &session_totals, &quota_cache);
 
-                let (quota_statuses, eff) = quota::evaluate_controls(
-                    &rules,
-                    &session_totals,
-                    &quota_cache.daily,
-                    &quota_cache.weekly,
-                    &quota_cache.monthly,
-                );
-                *shared.effective_controls.lock().unwrap() = eff;
-
-                for (exe, status) in quota_statuses {
-                    if let Some(p) = out.processes.get_mut(&exe) {
-                        p.quota_status = Some(status);
+                if ui_visible {
+                    for (exe, status) in quota_statuses {
+                        if let Some(p) = out.processes.get_mut(&exe) {
+                            p.quota_status = Some(status);
+                        }
                     }
-                }
-
-                let snap = Snapshot {
-                    mode: mode.clone(),
-                    processes: out.processes,
-                    rules: rules.clone(),
-                    adapters: out.adapters,
-                    is_metered: out.is_metered,
-                    system_proxy_server: out.system_proxy_server,
-                    has_tun_adapter: out.has_tun_adapter,
-                    total_down_rate: out.total_down_rate,
-                    total_up_rate: out.total_up_rate,
-                    session_total_down: out.session_total_down,
-                    session_total_up: out.session_total_up,
-                    paused: shared.paused.load(Ordering::Relaxed),
-                };
-
-                if snapshot_tx.send(snap).is_err() {
-                    shared.running.store(false, Ordering::Relaxed);
-                    dns_etw::stop_dns_etw_session();
-                    flush_pending(db, &mut pending_deltas);
-                    break;
+                    let snap = build_snapshot(
+                        &mode,
+                        &rules,
+                        out,
+                        shared.paused.load(Ordering::Relaxed),
+                    );
+                    if !publish_snapshot(&snapshot_tx, &snapshot_drain_rx, snap) {
+                        shared.running.store(false, Ordering::Relaxed);
+                        shared.notify_drainer();
+                        dns_etw::stop_dns_etw_session();
+                        flush_pending(db, &mut pending_deltas);
+                        break;
+                    }
+                    shared.wake_ui();
+                } else {
+                    // 隐藏在系统托盘时：仅在规则/暂停变更，或网速变动且满足 2 秒节流时才唤醒主线程刷新托盘
+                    let paused = shared.paused.load(Ordering::Relaxed);
+                    let tray_key = (out.total_down_rate, out.total_up_rate, paused, rules_version);
+                    let urgent = last_hidden_tray_key
+                        .is_none_or(|(_, _, prev_p, prev_r)| prev_p != paused || prev_r != rules_version);
+                    let changed = last_hidden_tray_key != Some(tray_key);
+                    let due = last_hidden_wake.elapsed() >= Duration::from_secs(2);
+                    if urgent || (changed && due) {
+                        last_hidden_tray_key = Some(tray_key);
+                        last_hidden_wake = Instant::now();
+                        let snap = build_snapshot(&mode, &rules, out, paused);
+                        if !publish_snapshot(&snapshot_tx, &snapshot_drain_rx, snap) {
+                            shared.running.store(false, Ordering::Relaxed);
+                            shared.notify_drainer();
+                            dns_etw::stop_dns_etw_session();
+                            flush_pending(db, &mut pending_deltas);
+                            break;
+                        }
+                        shared.wake_ui();
+                    }
                 }
             }
         }
     }
 
     tracing::info!("aggregator thread exiting");
+}
+
+fn fill_connection_domains(
+    shared: &Shared,
+    processes: &mut HashMap<String, crate::types::ProcessStats>,
+    prune: bool,
+) {
+    let mut doms = shared.domains.lock().unwrap();
+    if prune {
+        doms.prune(Local::now().timestamp());
+    }
+    for ps in processes.values_mut() {
+        for cn in &mut ps.connections {
+            if cn.domain.is_none()
+                && let Some(rem) = cn.remote
+            {
+                cn.domain = doms.lookup(cn.pid, rem.ip());
+            }
+        }
+    }
+}
+
+fn build_snapshot(
+    mode: &CaptureMode,
+    rules: &HashMap<String, AppRule>,
+    out: flows::FlowSnapshotOut,
+    paused: bool,
+) -> Snapshot {
+    Snapshot {
+        mode: mode.clone(),
+        processes: out.processes,
+        rules: rules.clone(),
+        adapters: out.adapters,
+        is_metered: out.is_metered,
+        system_proxy_server: out.system_proxy_server,
+        has_tun_adapter: out.has_tun_adapter,
+        total_down_rate: out.total_down_rate,
+        total_up_rate: out.total_up_rate,
+        session_total_down: out.session_total_down,
+        session_total_up: out.session_total_up,
+        global_down_history: out.global_down_history,
+        global_up_history: out.global_up_history,
+        paused,
+    }
 }

@@ -1,6 +1,6 @@
 //! 5 元组流表、端口归属回退表、网卡/代理路由归因、进程级流量计数与单连接深度诊断追踪。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 
 use chrono::Local;
@@ -14,8 +14,8 @@ use super::sockets::{
     IPPROTO_TCP, SocketSnapshot, UNKNOWN_EXE, display_name, query_socket_tables, resolve_pid_path,
 };
 use crate::types::{
-    AdapterInfo, AdapterKind, ChildPidStats, ConnectionInfo, PROCESS_HISTORY_LEN, ProcessStats,
-    TcpConnState, TrafficRoute,
+    AdapterInfo, AdapterKind, ChildPidStats, ConnectionInfo, GLOBAL_HISTORY_LEN,
+    PROCESS_HISTORY_LEN, ProcessStats, TcpConnState, TrafficRoute,
 };
 
 /// 端口回退映射键：`(protocol, is_ipv6, local_port)`。
@@ -97,6 +97,8 @@ struct PidCounter {
     session_up: u64,
     down_accum: u64,
     up_accum: u64,
+    last_down_rate: u64,
+    last_up_rate: u64,
 }
 
 /// 单个可执行文件的流量与速率滚动计数器。
@@ -107,6 +109,8 @@ struct ExeCounter {
     session_up: u64,
     down_accum: u64,
     up_accum: u64,
+    last_down_rate: u64,
+    last_up_rate: u64,
     down_history: Vec<u64>,
     up_history: Vec<u64>,
     pid_counters: HashMap<u32, PidCounter>,
@@ -115,6 +119,8 @@ struct ExeCounter {
 /// 每次 1 Hz 快照产出的完整数据。
 pub struct FlowSnapshotOut {
     pub processes: HashMap<String, ProcessStats>,
+    /// 本次运行各程序的累计总字节数（无论窗口是否隐藏都会产出，供配额评估使用）。
+    pub session_totals: HashMap<String, u64>,
     pub adapters: Vec<AdapterInfo>,
     pub is_metered: bool,
     pub system_proxy_server: Option<String>,
@@ -125,6 +131,8 @@ pub struct FlowSnapshotOut {
     pub total_up_rate: u64,
     pub session_total_down: u64,
     pub session_total_up: u64,
+    pub global_down_history: Vec<u64>,
+    pub global_up_history: Vec<u64>,
 }
 
 /// 单程序展示的最大连接明细条数（防止极端 P2P 场景数千条连接拖慢 UI）。
@@ -153,6 +161,12 @@ pub struct FlowTable {
     adapters: AdapterCatalog,
     /// 每秒按网卡索引累计的 `(down, up)` 字节数（仅统计非回环包）。
     adapter_accum: HashMap<u32, (u64, u64)>,
+    /// 上一秒各网卡结算出的 `(down, up)` 速率，用于窗口恢复时无损重建 UI 视图。
+    last_adapter_rates: HashMap<u32, (u64, u64)>,
+    last_total_down_rate: u64,
+    last_total_up_rate: u64,
+    global_down_hist: VecDeque<u64>,
+    global_up_hist: VecDeque<u64>,
     session_total_down: u64,
     session_total_up: u64,
     qpc_freq: i64,
@@ -166,6 +180,10 @@ impl Default for FlowTable {
 
 impl FlowTable {
     pub fn new() -> Self {
+        let mut global_down_hist = VecDeque::with_capacity(GLOBAL_HISTORY_LEN);
+        let mut global_up_hist = VecDeque::with_capacity(GLOBAL_HISTORY_LEN);
+        global_down_hist.resize(GLOBAL_HISTORY_LEN, 0);
+        global_up_hist.resize(GLOBAL_HISTORY_LEN, 0);
         Self {
             flows: HashMap::new(),
             port_owners: HashMap::new(),
@@ -177,6 +195,11 @@ impl FlowTable {
             pid_services: HashMap::new(),
             adapters: AdapterCatalog::default(),
             adapter_accum: HashMap::new(),
+            last_adapter_rates: HashMap::new(),
+            last_total_down_rate: 0,
+            last_total_up_rate: 0,
+            global_down_hist,
+            global_up_hist,
             session_total_down: 0,
             session_total_up: 0,
             qpc_freq: query_qpc_frequency(),
@@ -603,8 +626,8 @@ impl FlowTable {
         }
     }
 
-    pub fn known_pids(&self) -> HashSet<u32> {
-        self.pid_cache.keys().copied().collect()
+    pub fn known_pid_paths(&self) -> HashMap<u32, Option<String>> {
+        self.pid_cache.clone()
     }
 
     /// 应用在锁外采集到的系统 Socket 表快照（含 TCP 状态、系统服务名、监听表与进程命令行）。
@@ -621,7 +644,11 @@ impl FlowTable {
 
         if snap.complete {
             let mut fresh = HashMap::new();
+            let mut active_pids: HashSet<u32> = HashSet::with_capacity(snap.rows.len());
             for row in &snap.rows {
+                if row.pid != 0 {
+                    active_pids.insert(row.pid);
+                }
                 if row.local.port() == 0 {
                     continue;
                 }
@@ -631,6 +658,9 @@ impl FlowTable {
             }
             let recent: Vec<_> = self.recent_port_owners.drain().collect();
             for (k, v) in recent {
+                if v.0 != 0 {
+                    active_pids.insert(v.0);
+                }
                 fresh.insert(k, v);
             }
             self.port_owners = fresh;
@@ -642,14 +672,46 @@ impl FlowTable {
                 .collect();
             let now_ts = Local::now().timestamp();
             self.flows.retain(|k, entry| {
-                if entry.ephemeral {
+                let keep = if entry.ephemeral {
                     now_ts - entry.last_active_ts <= EPHEMERAL_TTL_SECS
                 } else if k.protocol == IPPROTO_TCP {
                     active_tcp.contains(k) || now_ts - entry.last_active_ts <= 5
                 } else {
                     now_ts - entry.last_active_ts <= 60
+                };
+                if keep && entry.pid != 0 {
+                    active_pids.insert(entry.pid);
                 }
+                keep
             });
+
+            for &(pid, _) in self.listeners.values() {
+                if pid != 0 {
+                    active_pids.insert(pid);
+                }
+            }
+
+            // 定期回收已退出进程的 PID 路径/命令行/服务缓存，防止长期运行导致内存缓慢膨胀
+            if self.pid_cache.len() > 256 {
+                self.pid_cache.retain(|pid, _| active_pids.contains(pid));
+            }
+            if self.pid_cmdlines.len() > 128 {
+                self.pid_cmdlines.retain(|pid, _| active_pids.contains(pid));
+            }
+            if self.pid_services.len() > 128 {
+                self.pid_services.retain(|pid, _| active_pids.contains(pid));
+            }
+            for counter in self.counters.values_mut() {
+                if counter.pid_counters.len() > 16 {
+                    counter.pid_counters.retain(|pid, pc| {
+                        active_pids.contains(pid)
+                            || pc.session_down > 0
+                            || pc.session_up > 0
+                            || pc.down_accum > 0
+                            || pc.up_accum > 0
+                    });
+                }
+            }
         }
 
         for row in &snap.rows {
@@ -682,7 +744,7 @@ impl FlowTable {
     /// 启动时引导加载网卡画像与现有连接。
     pub fn bootstrap(&mut self) {
         self.adapters = AdapterCatalog::refresh();
-        let snap = query_socket_tables(&self.known_pids());
+        let snap = query_socket_tables(&self.known_pid_paths());
         let n = self.apply_socket_snapshot(snap);
         tracing::info!(
             "bootstrapped {} adapters, {} existing socket entries (tun={}, proxy={:?})",
@@ -713,10 +775,23 @@ impl FlowTable {
         }
     }
 
-    /// 每秒执行一次：结算速率、计算真实物理总吞吐（去重 TUN/回环）、生成网卡与连接精细快照。
+    /// 每秒执行一次完整快照（兼容测试与可见窗口路径）。
+    #[cfg(test)]
     pub fn snapshot(
         &mut self,
         estats: &HashMap<(SocketAddr, SocketAddr), TcpQuality>,
+    ) -> FlowSnapshotOut {
+        self.snapshot_with_detail(estats, true)
+    }
+
+    /// 每秒执行一次：结算速率、推进 60 秒全局/进程历史、计算物理总吞吐与 SQLite 增量。
+    ///
+    /// 当 `detailed == false`（窗口隐藏在托盘）时跳过构建 UI 专属的进程/连接详情树，
+    /// 仅产出配额所需的 `session_totals`、落盘 `deltas` 与托盘速率摘要，大幅降低后台内存分配。
+    pub fn snapshot_with_detail(
+        &mut self,
+        estats: &HashMap<(SocketAddr, SocketAddr), TcpQuality>,
+        detailed: bool,
     ) -> FlowSnapshotOut {
         let now_ts = Local::now().timestamp();
         self.flows
@@ -728,24 +803,146 @@ impl FlowTable {
         let mut hw_up_rate = 0u64;
         let mut has_hw_adapter = false;
 
+        for rec in self.adapters.by_index.values() {
+            if rec.info.kind == AdapterKind::Loopback {
+                continue;
+            }
+            let (d, u) = adapter_rates.get(&rec.info.if_idx).copied().unwrap_or((0, 0));
+            if (rec.info.is_up || d > 0 || u > 0)
+                && rec.info.is_hardware
+                && rec.info.kind.is_physical()
+            {
+                has_hw_adapter = true;
+                hw_down_rate = hw_down_rate.saturating_add(d);
+                hw_up_rate = hw_up_rate.saturating_add(u);
+            }
+        }
+        self.last_adapter_rates = adapter_rates;
+
+        // 2. 结算连接级速率
+        for entry in self.flows.values_mut() {
+            entry.down_rate = entry.down_accum;
+            entry.up_rate = entry.up_accum;
+            entry.down_total = entry.down_total.saturating_add(entry.down_accum);
+            entry.up_total = entry.up_total.saturating_add(entry.up_accum);
+            entry.down_accum = 0;
+            entry.up_accum = 0;
+        }
+
+        // 3. 结算进程级速率、60 秒滚动曲线、SQLite 增量与配额基线
+        let mut deltas = Vec::new();
+        let mut session_totals = HashMap::with_capacity(self.counters.len());
+        let mut sum_proc_down_rate = 0u64;
+        let mut sum_proc_up_rate = 0u64;
+
+        for (exe, c) in self.counters.iter_mut() {
+            let down_rate = c.down_accum;
+            let up_rate = c.up_accum;
+            c.last_down_rate = down_rate;
+            c.last_up_rate = up_rate;
+            c.session_down = c.session_down.saturating_add(down_rate);
+            c.session_up = c.session_up.saturating_add(up_rate);
+            c.down_accum = 0;
+            c.up_accum = 0;
+
+            push_capped(&mut c.down_history, down_rate, PROCESS_HISTORY_LEN);
+            push_capped(&mut c.up_history, up_rate, PROCESS_HISTORY_LEN);
+
+            for pc in c.pid_counters.values_mut() {
+                let cdr = pc.down_accum;
+                let cur = pc.up_accum;
+                pc.last_down_rate = cdr;
+                pc.last_up_rate = cur;
+                pc.session_down = pc.session_down.saturating_add(cdr);
+                pc.session_up = pc.session_up.saturating_add(cur);
+                pc.down_accum = 0;
+                pc.up_accum = 0;
+            }
+
+            sum_proc_down_rate = sum_proc_down_rate.saturating_add(down_rate);
+            sum_proc_up_rate = sum_proc_up_rate.saturating_add(up_rate);
+
+            session_totals.insert(exe.clone(), c.session_down.saturating_add(c.session_up));
+            if down_rate > 0 || up_rate > 0 {
+                let display_title = friendly_app_title(exe);
+                deltas.push((exe.clone(), display_title, down_rate, up_rate));
+            }
+        }
+
+        // 若本机存在活跃物理网卡，则顶栏全局速率仅汇总物理网卡，彻底消除 TUN/本地代理双计；
+        // 在纯虚拟网卡环境或单测中自动回退到进程累计。
+        let (total_down_rate, total_up_rate) = if has_hw_adapter {
+            (hw_down_rate, hw_up_rate)
+        } else {
+            (sum_proc_down_rate, sum_proc_up_rate)
+        };
+
+        self.last_total_down_rate = total_down_rate;
+        self.last_total_up_rate = total_up_rate;
+        self.session_total_down = self.session_total_down.saturating_add(total_down_rate);
+        self.session_total_up = self.session_total_up.saturating_add(total_up_rate);
+
+        self.global_down_hist.push_back(total_down_rate);
+        while self.global_down_hist.len() > GLOBAL_HISTORY_LEN {
+            self.global_down_hist.pop_front();
+        }
+        self.global_up_hist.push_back(total_up_rate);
+        while self.global_up_hist.len() > GLOBAL_HISTORY_LEN {
+            self.global_up_hist.pop_front();
+        }
+
+        if !detailed {
+            return FlowSnapshotOut {
+                processes: HashMap::new(),
+                session_totals,
+                adapters: Vec::new(),
+                is_metered: self.adapters.is_metered,
+                system_proxy_server: None,
+                has_tun_adapter: self.adapters.has_tun_adapter,
+                deltas,
+                total_down_rate,
+                total_up_rate,
+                session_total_down: self.session_total_down,
+                session_total_up: self.session_total_up,
+                global_down_history: Vec::new(),
+                global_up_history: Vec::new(),
+            };
+        }
+
+        let mut out = self.build_ui_view(estats);
+        out.session_totals = session_totals;
+        out.deltas = deltas;
+        out
+    }
+
+    /// 基于最近一次已结算的计数器状态构建完整 UI 视图（不重复累加字节、不推进历史序列）。
+    ///
+    /// 用于主窗口从托盘恢复显示时立即向界面回填完整进程与连接表。
+    pub fn build_ui_view(
+        &mut self,
+        estats: &HashMap<(SocketAddr, SocketAddr), TcpQuality>,
+    ) -> FlowSnapshotOut {
         let mut adapters_out: Vec<AdapterInfo> = self
             .adapters
             .by_index
             .values()
             .filter(|rec| {
-                let (d, u) = adapter_rates.get(&rec.info.if_idx).copied().unwrap_or((0, 0));
+                let (d, u) = self
+                    .last_adapter_rates
+                    .get(&rec.info.if_idx)
+                    .copied()
+                    .unwrap_or((0, 0));
                 rec.info.kind != AdapterKind::Loopback && (rec.info.is_up || d > 0 || u > 0)
             })
             .map(|rec| {
                 let mut info = rec.info.clone();
-                let (d, u) = adapter_rates.get(&info.if_idx).copied().unwrap_or((0, 0));
+                let (d, u) = self
+                    .last_adapter_rates
+                    .get(&info.if_idx)
+                    .copied()
+                    .unwrap_or((0, 0));
                 info.down_rate = d;
                 info.up_rate = u;
-                if info.is_hardware && info.kind.is_physical() {
-                    has_hw_adapter = true;
-                    hw_down_rate = hw_down_rate.saturating_add(d);
-                    hw_up_rate = hw_up_rate.saturating_add(u);
-                }
                 info
             })
             .collect();
@@ -768,16 +965,8 @@ impl FlowTable {
                 .then_with(|| a.if_idx.cmp(&b.if_idx))
         });
 
-        // 2. 结算连接级速率、归属网卡、代理路由与按需 EStats 延迟/重传
         let mut conns_by_exe: HashMap<String, Vec<ConnectionInfo>> = HashMap::new();
         for (key, entry) in self.flows.iter_mut() {
-            entry.down_rate = entry.down_accum;
-            entry.up_rate = entry.up_accum;
-            entry.down_total = entry.down_total.saturating_add(entry.down_accum);
-            entry.up_total = entry.up_total.saturating_add(entry.up_accum);
-            entry.down_accum = 0;
-            entry.up_accum = 0;
-
             if entry.exe_path.is_empty() {
                 continue;
             }
@@ -859,36 +1048,15 @@ impl FlowTable {
             }
         }
 
-        // 3. 聚合进程级统计、主网卡/代理路由拆分与系统服务列表
         let mut processes = HashMap::with_capacity(self.counters.len());
-        let mut deltas = Vec::new();
-        let mut sum_proc_down_rate = 0u64;
-        let mut sum_proc_up_rate = 0u64;
+        let mut session_totals = HashMap::with_capacity(self.counters.len());
 
-        for (exe, c) in self.counters.iter_mut() {
-            let down_rate = c.down_accum;
-            let up_rate = c.up_accum;
-            c.session_down = c.session_down.saturating_add(down_rate);
-            c.session_up = c.session_up.saturating_add(up_rate);
-            c.down_accum = 0;
-            c.up_accum = 0;
-
-            push_capped(&mut c.down_history, down_rate, PROCESS_HISTORY_LEN);
-            push_capped(&mut c.up_history, up_rate, PROCESS_HISTORY_LEN);
-
-            sum_proc_down_rate = sum_proc_down_rate.saturating_add(down_rate);
-            sum_proc_up_rate = sum_proc_up_rate.saturating_add(up_rate);
-
+        for (exe, c) in &self.counters {
             let name = display_name(exe);
             let display_title = friendly_app_title(exe);
-            if down_rate > 0 || up_rate > 0 {
-                deltas.push((exe.clone(), display_title.clone(), down_rate, up_rate));
-            }
-
             let conns = conns_by_exe.remove(exe).unwrap_or_default();
             let connection_count = conns.len();
 
-            // 计算每个程序的网卡分布、路由分布与服务集合
             let mut adapter_weights: HashMap<u32, u64> = HashMap::new();
             let mut route_weights: HashMap<TrafficRoute, u64> = HashMap::new();
             let mut direct_rate = 0u64;
@@ -905,7 +1073,8 @@ impl FlowTable {
                     service_set.insert(svc.clone());
                 }
                 let r_sum = cn.down_rate.saturating_add(cn.up_rate);
-                let weight = r_sum.saturating_mul(1000)
+                let weight = r_sum
+                    .saturating_mul(1000)
                     .saturating_add(cn.down_total.saturating_add(cn.up_total))
                     .saturating_add(1);
 
@@ -936,13 +1105,7 @@ impl FlowTable {
             let routes_used: Vec<TrafficRoute> = route_list.into_iter().map(|(r, _)| r).collect();
 
             let mut children: Vec<ChildPidStats> = Vec::with_capacity(c.pid_counters.len());
-            for (&child_pid, pc) in c.pid_counters.iter_mut() {
-                let cdr = pc.down_accum;
-                let cur = pc.up_accum;
-                pc.session_down = pc.session_down.saturating_add(cdr);
-                pc.session_up = pc.session_up.saturating_add(cur);
-                pc.down_accum = 0;
-                pc.up_accum = 0;
+            for (&child_pid, pc) in &c.pid_counters {
                 let cc = pid_conn_counts.get(&child_pid).copied().unwrap_or(0);
                 let pid_svc = self.pid_services.get(&child_pid).and_then(|set| {
                     let mut v: Vec<&str> = set.iter().map(|s| s.as_str()).collect();
@@ -952,16 +1115,18 @@ impl FlowTable {
                     }
                     if v.is_empty() { None } else { Some(v.join(", ")) }
                 });
-                let cmdline = self
-                    .pid_cmdlines
-                    .get(&child_pid)
-                    .and_then(|o| o.clone());
+                let cmdline = self.pid_cmdlines.get(&child_pid).and_then(|o| o.clone());
 
-                if cc > 0 || pc.session_down > 0 || pc.session_up > 0 || cdr > 0 || cur > 0 {
+                if cc > 0
+                    || pc.session_down > 0
+                    || pc.session_up > 0
+                    || pc.last_down_rate > 0
+                    || pc.last_up_rate > 0
+                {
                     children.push(ChildPidStats {
                         pid: child_pid,
-                        down_rate: cdr,
-                        up_rate: cur,
+                        down_rate: pc.last_down_rate,
+                        up_rate: pc.last_up_rate,
                         session_down: pc.session_down,
                         session_up: pc.session_up,
                         connection_count: cc,
@@ -985,6 +1150,7 @@ impl FlowTable {
                 .find_map(|ch| ch.command_line.clone())
                 .or_else(|| self.pid_cmdlines.get(&c.pid).and_then(|o| o.clone()));
 
+            session_totals.insert(exe.clone(), c.session_down.saturating_add(c.session_up));
             processes.insert(
                 exe.clone(),
                 ProcessStats {
@@ -992,8 +1158,8 @@ impl FlowTable {
                     exe_path: exe.clone(),
                     name,
                     display_title,
-                    down_rate,
-                    up_rate,
+                    down_rate: c.last_down_rate,
+                    up_rate: c.last_up_rate,
                     session_down: c.session_down,
                     session_up: c.session_up,
                     down_history: c.down_history.clone(),
@@ -1016,28 +1182,20 @@ impl FlowTable {
             );
         }
 
-        // 若本机存在活跃物理网卡，则顶栏全局速率仅汇总物理网卡，彻底消除 TUN/本地代理双计；
-        // 在纯虚拟网卡环境或单测中自动回退到进程累计。
-        let (total_down_rate, total_up_rate) = if has_hw_adapter {
-            (hw_down_rate, hw_up_rate)
-        } else {
-            (sum_proc_down_rate, sum_proc_up_rate)
-        };
-
-        self.session_total_down = self.session_total_down.saturating_add(total_down_rate);
-        self.session_total_up = self.session_total_up.saturating_add(total_up_rate);
-
         FlowSnapshotOut {
             processes,
+            session_totals,
             adapters: adapters_out,
             is_metered: self.adapters.is_metered,
             system_proxy_server: self.adapters.system_proxy_display.clone(),
             has_tun_adapter: self.adapters.has_tun_adapter,
-            deltas,
-            total_down_rate,
-            total_up_rate,
+            deltas: Vec::new(),
+            total_down_rate: self.last_total_down_rate,
+            total_up_rate: self.last_total_up_rate,
             session_total_down: self.session_total_down,
             session_total_up: self.session_total_up,
+            global_down_history: self.global_down_hist.iter().copied().collect(),
+            global_up_history: self.global_up_hist.iter().copied().collect(),
         }
     }
 }
@@ -1316,5 +1474,42 @@ mod tests {
         let mihomo = snap.processes.get("c:\\proxy\\mihomo.exe").unwrap();
         assert_eq!(mihomo.primary_adapter_name, "WLAN");
         assert_eq!(mihomo.connections[0].route, TrafficRoute::Direct);
+    }
+
+    #[test]
+    fn hidden_snapshot_skips_ui_detail_and_restore_preserves_totals() {
+        let mut ft = FlowTable::new();
+        let local = sa([192, 168, 1, 10], 55000);
+        let remote = sa([1, 1, 1, 1], 443);
+
+        ft.record_packet(
+            Some("c:\\apps\\browser.exe"),
+            100,
+            Some((6, local, remote)),
+            0,
+            4096,
+            512,
+            None,
+            None,
+        );
+
+        let hidden = ft.snapshot_with_detail(&HashMap::new(), false);
+        assert!(hidden.processes.is_empty(), "hidden snapshot should skip UI process tree");
+        assert_eq!(hidden.total_down_rate, 4096);
+        assert_eq!(hidden.total_up_rate, 512);
+        assert_eq!(hidden.deltas.len(), 1);
+        assert_eq!(
+            hidden.session_totals.get("c:\\apps\\browser.exe").copied(),
+            Some(4608)
+        );
+
+        let restored = ft.build_ui_view(&HashMap::new());
+        assert_eq!(restored.total_down_rate, 4096);
+        assert_eq!(restored.session_total_down, 4096);
+        assert_eq!(restored.global_down_history.last().copied(), Some(4096));
+        let proc_s = restored.processes.get("c:\\apps\\browser.exe").unwrap();
+        assert_eq!(proc_s.session_down, 4096);
+        assert_eq!(proc_s.session_up, 512);
+        assert_eq!(proc_s.connections.len(), 1);
     }
 }
