@@ -460,8 +460,8 @@ pub fn show_monitor_view(
 
                 if g.is_expandable() && state.expanded_groups.contains(&g.group_key) {
                     if g.member_exes.len() > 1 {
-                        for member_idx in 0..g.member_exes.len() {
-                            if snap.processes.contains_key(&g.member_exes[member_idx]) {
+                        for (member_idx, member_exe) in g.member_exes.iter().enumerate() {
+                            if snap.processes.contains_key(member_exe) {
                                 vrows.push(VirtualRow {
                                     y,
                                     height: 34.0,
