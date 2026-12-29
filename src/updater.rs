@@ -226,19 +226,27 @@ pub fn open_url_in_browser(url: &str) -> Result<(), String> {
     }
 }
 
-/// 启动已下载的 Windows 安装包，并附带 `/CLOSEAPPLICATIONS` 便于平滑覆盖升级。
+/// 构造 Inno Setup 升级安装参数：平滑关闭旧进程，并同步当前应用界面语言。
+fn installer_launch_args(lang: crate::i18n::Lang) -> &'static str {
+    match lang {
+        crate::i18n::Lang::ZhCn => "/CLOSEAPPLICATIONS /LANG=chinesesimplified",
+        crate::i18n::Lang::EnUs => "/CLOSEAPPLICATIONS /LANG=english",
+    }
+}
+
+/// 启动已下载的 Windows 安装包，并附带 `/CLOSEAPPLICATIONS` 与当前界面语言参数便于平滑覆盖升级。
 pub fn launch_installer(path: &Path) -> Result<(), String> {
     if !path.is_file() {
         return Err("Installer file not found".to_string());
     }
     let path_w = HSTRING::from(path.as_os_str());
-    let args_w = w!("/CLOSEAPPLICATIONS");
+    let args_w = HSTRING::from(installer_launch_args(crate::i18n::Lang::current()));
     let ret = unsafe {
         ShellExecuteW(
             None,
             w!("open"),
             PCWSTR(path_w.as_ptr()),
-            args_w,
+            PCWSTR(args_w.as_ptr()),
             PCWSTR::null(),
             SW_SHOWNORMAL,
         )
@@ -843,5 +851,17 @@ mod tests {
             "http://github.com/lee-lipeng/NetPulse/releases/download/v0.2.0/NetPulse.exe"
         ));
         assert!(!is_trusted_download_url("https://evil.example.com/setup.exe"));
+    }
+
+    #[test]
+    fn builds_installer_launch_args_matching_ui_language() {
+        assert_eq!(
+            installer_launch_args(crate::i18n::Lang::ZhCn),
+            "/CLOSEAPPLICATIONS /LANG=chinesesimplified"
+        );
+        assert_eq!(
+            installer_launch_args(crate::i18n::Lang::EnUs),
+            "/CLOSEAPPLICATIONS /LANG=english"
+        );
     }
 }

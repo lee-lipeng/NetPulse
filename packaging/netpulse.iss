@@ -29,9 +29,18 @@ AppMutex=Global\NetPulseSingleInstanceMutex
 CloseApplications=force
 CloseApplicationsFilter=netpulse.exe
 RestartApplications=no
+; 按用户 Windows 系统显示语言自动匹配安装向导语言，无需弹出语言选择框
+LanguageDetectionMethod=uilanguage
+ShowLanguageDialog=no
 
 [Languages]
+; 英文作为非中文系统的默认回退；简体中文优先使用 Inno Setup 6.5+ 官方语言包，旧版编译器自动回退到仓库内嵌文件
 Name: "english"; MessagesFile: "compiler:Default.isl"
+#if FileExists(AddBackslash(CompilerPath) + "Languages\ChineseSimplified.isl")
+Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+#else
+Name: "chinesesimplified"; MessagesFile: "languages\ChineseSimplified.isl"
+#endif
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked

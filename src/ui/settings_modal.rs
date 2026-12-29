@@ -101,7 +101,7 @@ impl SettingsModal {
                 ui.spacing_mut().item_spacing.y = 0.0;
 
                 // 主体内容区：常规窗口高度直接展开渲染，彻底避免 ScrollArea auto_shrink 导致首帧从下往上跳动
-                let need_scroll = screen.height() < 680.0;
+                let need_scroll = screen.height() < 700.0;
                 let fixed_scroll_h = (screen.height() - 180.0).max(220.0);
                 egui::Frame::NONE
                     .inner_margin(egui::Margin {
@@ -365,22 +365,60 @@ impl SettingsModal {
 
                                         row_divider(ui, p);
 
+                                        // 第一行：左侧版本信息（按实际按钮文案动态预留右侧安全区，防止截断浪费与重叠），右侧仅放主操作按钮
+                                        let ver_text =
+                                            trf!(SettingVersionInfo, ver = APP_VERSION);
+                                        let action_btn_label = match update_state {
+                                            UpdateState::Idle | UpdateState::UpToDate => {
+                                                Some(tr!(BtnCheckUpdate))
+                                            }
+                                            UpdateState::ReadyToInstall { .. } => {
+                                                Some(tr!(BtnInstallUpdate))
+                                            }
+                                            UpdateState::Error(_) => Some(tr!(BtnRetry)),
+                                            UpdateState::Checking
+                                            | UpdateState::Available(_)
+                                            | UpdateState::Downloading { .. } => None,
+                                        };
+                                        let right_reserve = action_btn_label.map_or(0.0, |lbl| {
+                                            let w = ui
+                                                .painter()
+                                                .layout_no_wrap(
+                                                    lbl.to_string(),
+                                                    egui::FontId::proportional(11.0),
+                                                    p.text_primary,
+                                                )
+                                                .size()
+                                                .x;
+                                            w + 30.0
+                                        });
+                                        let ver_w =
+                                            (ui.available_width() - right_reserve).max(160.0);
+
                                         ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(trf!(
-                                                    SettingVersionInfo,
-                                                    ver = APP_VERSION
-                                                ))
-                                                .monospace()
-                                                .size(11.0)
-                                                .color(p.text_muted),
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(ver_w, 26.0),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&ver_text)
+                                                                .monospace()
+                                                                .size(11.0)
+                                                                .color(p.text_muted),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(&ver_text);
+                                                },
                                             );
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
                                                 |ui| {
                                                     ui.spacing_mut().item_spacing.x = 6.0;
                                                     match update_state {
-                                                        UpdateState::Idle => {
+                                                        UpdateState::Idle
+                                                        | UpdateState::UpToDate => {
                                                             if small_outline_button(
                                                                 ui,
                                                                 tr!(BtnCheckUpdate),
@@ -389,76 +427,6 @@ impl SettingsModal {
                                                                 res.update_action =
                                                                     Some(UpdateUiAction::CheckNow);
                                                             }
-                                                        }
-                                                        UpdateState::Checking => {
-                                                            ui.label(
-                                                                RichText::new(tr!(UpdateChecking))
-                                                                    .size(11.0)
-                                                                    .color(p.text_muted),
-                                                            );
-                                                        }
-                                                        UpdateState::UpToDate => {
-                                                            if small_outline_button(
-                                                                ui,
-                                                                tr!(BtnCheckUpdate),
-                                                                p,
-                                                            ) {
-                                                                res.update_action =
-                                                                    Some(UpdateUiAction::CheckNow);
-                                                            }
-                                                            ui.label(
-                                                                RichText::new(tr!(UpdateUpToDate))
-                                                                    .size(11.0)
-                                                                    .color(p.ok),
-                                                            );
-                                                        }
-                                                        UpdateState::Available(info) => {
-                                                            if info.installer_url.is_some()
-                                                                && geist_primary_button(
-                                                                    ui,
-                                                                    tr!(BtnUpdateNow),
-                                                                    Vec2::new(0.0, 24.0),
-                                                                    p,
-                                                                )
-                                                                .clicked()
-                                                            {
-                                                                res.update_action = Some(
-                                                                    UpdateUiAction::Download(
-                                                                        info.clone(),
-                                                                    ),
-                                                                );
-                                                            }
-                                                            if small_outline_button(
-                                                                ui,
-                                                                tr!(BtnOpenRelease),
-                                                                p,
-                                                            ) {
-                                                                res.update_action = Some(
-                                                                    UpdateUiAction::OpenUrl(
-                                                                        info.release_url.clone(),
-                                                                    ),
-                                                                );
-                                                            }
-                                                        }
-                                                        UpdateState::Downloading {
-                                                            info,
-                                                            downloaded,
-                                                            total,
-                                                        } => {
-                                                            let prog = format_download_progress(
-                                                                *downloaded,
-                                                                *total,
-                                                            );
-                                                            ui.label(
-                                                                RichText::new(trf!(
-                                                                    UpdateDownloading,
-                                                                    tag = info.tag,
-                                                                    progress = prog
-                                                                ))
-                                                                .monospace()
-                                                                .size(11.0)
-                                                                .color(p.accent),
-                                                            );
                                                         }
                                                         UpdateState::ReadyToInstall {
                                                             file_path,
@@ -489,64 +457,155 @@ impl SettingsModal {
                                                                     Some(UpdateUiAction::CheckNow);
                                                             }
                                                         }
+                                                        UpdateState::Checking
+                                                        | UpdateState::Available(_)
+                                                        | UpdateState::Downloading { .. } => {}
                                                     }
                                                 },
                                             );
                                         });
 
+                                        // 第二行：独立更新状态反馈行（避免与版本号同行挤压重叠）
                                         match update_state {
-                                            UpdateState::Available(info) => {
+                                            UpdateState::Idle => {}
+                                            UpdateState::Checking => {
                                                 ui.add_space(4.0);
+                                                update_status_line(
+                                                    ui,
+                                                    p.text_muted,
+                                                    tr!(UpdateChecking),
+                                                    p.text_muted,
+                                                );
+                                            }
+                                            UpdateState::UpToDate => {
+                                                ui.add_space(4.0);
+                                                update_status_line(
+                                                    ui,
+                                                    p.ok,
+                                                    tr!(UpdateUpToDate),
+                                                    p.ok,
+                                                );
+                                            }
+                                            UpdateState::Available(info) => {
+                                                ui.add_space(6.0);
+                                                let avail_text = trf!(
+                                                    UpdateAvailableBanner,
+                                                    tag = info.tag
+                                                );
+                                                let btn_reserve = if info.installer_url.is_some() {
+                                                    210.0
+                                                } else {
+                                                    104.0
+                                                };
+                                                let msg_w = (ui.available_width() - btn_reserve)
+                                                    .max(120.0);
+                                                ui.horizontal(|ui| {
+                                                    ui.allocate_ui_with_layout(
+                                                        Vec2::new(msg_w, 24.0),
+                                                        Layout::left_to_right(Align::Center),
+                                                        |ui| {
+                                                            update_status_line(
+                                                                ui,
+                                                                p.accent,
+                                                                &avail_text,
+                                                                p.accent,
+                                                            );
+                                                        },
+                                                    );
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                                            if info.installer_url.is_some()
+                                                                && geist_primary_button(
+                                                                    ui,
+                                                                    tr!(BtnUpdateNow),
+                                                                    Vec2::new(0.0, 24.0),
+                                                                    p,
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                res.update_action = Some(
+                                                                    UpdateUiAction::Download(
+                                                                        info.clone(),
+                                                                    ),
+                                                                );
+                                                            }
+                                                            if small_outline_button(
+                                                                ui,
+                                                                tr!(BtnOpenRelease),
+                                                                p,
+                                                            ) {
+                                                                res.update_action = Some(
+                                                                    UpdateUiAction::OpenUrl(
+                                                                        info.release_url.clone(),
+                                                                    ),
+                                                                );
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                            }
+                                            UpdateState::Downloading {
+                                                info,
+                                                downloaded,
+                                                total,
+                                            } => {
+                                                ui.add_space(4.0);
+                                                let prog =
+                                                    format_download_progress(*downloaded, *total);
                                                 ui.label(
                                                     RichText::new(trf!(
-                                                        UpdateAvailableBanner,
-                                                        tag = info.tag
+                                                        UpdateDownloading,
+                                                        tag = info.tag,
+                                                        progress = prog
                                                     ))
+                                                    .monospace()
                                                     .size(11.0)
                                                     .color(p.accent),
                                                 );
-                                            }
-                                            UpdateState::Downloading {
-                                                downloaded,
-                                                total: Some(total),
-                                                ..
-                                            } if *total > 0 => {
-                                                ui.add_space(5.0);
-                                                let ratio = (*downloaded as f32 / *total as f32)
-                                                    .clamp(0.0, 1.0);
-                                                ui.add(
-                                                    egui::ProgressBar::new(ratio)
-                                                        .desired_height(4.0)
-                                                        .fill(p.accent),
-                                                );
+                                                if let Some(total) = *total
+                                                    && total > 0
+                                                {
+                                                    ui.add_space(5.0);
+                                                    let ratio = (*downloaded as f32 / total as f32)
+                                                        .clamp(0.0, 1.0);
+                                                    ui.add(
+                                                        egui::ProgressBar::new(ratio)
+                                                            .desired_height(4.0)
+                                                            .fill(p.accent),
+                                                    );
+                                                }
                                             }
                                             UpdateState::ReadyToInstall { info, .. } => {
                                                 ui.add_space(4.0);
-                                                ui.label(
-                                                    RichText::new(trf!(
-                                                        UpdateReady,
-                                                        tag = info.tag
-                                                    ))
-                                                    .size(11.0)
-                                                    .color(p.ok),
-                                                );
+                                                let ready_text =
+                                                    trf!(UpdateReady, tag = info.tag);
+                                                update_status_line(ui, p.ok, &ready_text, p.ok);
                                             }
                                             UpdateState::Error(err) => {
                                                 ui.add_space(4.0);
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(trf!(
-                                                            UpdateCheckFailed,
-                                                            err = err
-                                                        ))
-                                                        .size(10.8)
-                                                        .color(p.danger),
+                                                let err_text =
+                                                    trf!(UpdateCheckFailed, err = err);
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    let (dr, _) = ui.allocate_exact_size(
+                                                        Vec2::splat(8.0),
+                                                        Sense::hover(),
+                                                    );
+                                                    ui.painter()
+                                                        .circle_filled(dr.center(), 2.8, p.danger);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&err_text)
+                                                                .size(10.8)
+                                                                .color(p.danger),
+                                                        )
+                                                        .truncate(),
                                                     )
-                                                    .truncate(),
-                                                )
-                                                .on_hover_text(err);
+                                                    .on_hover_text(err);
+                                                });
                                             }
-                                            _ => {}
                                         }
                                     });
                         };
@@ -955,6 +1014,18 @@ fn switch_row(
         });
     });
     changed
+}
+
+fn update_status_line(ui: &mut egui::Ui, dot_color: Color32, text: &str, text_color: Color32) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (dr, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+        ui.painter().circle_filled(dr.center(), 2.8, dot_color);
+        ui.add(
+            egui::Label::new(RichText::new(text).size(11.0).color(text_color)).truncate(),
+        )
+        .on_hover_text(text);
+    });
 }
 
 fn small_outline_button(ui: &mut egui::Ui, label: &str, p: &Palette) -> bool {
