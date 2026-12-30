@@ -1,6 +1,6 @@
 [package]
 name = "netpulse"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.95"
 description = "轻量原生 Windows 进程级实时网络监控、路由诊断、历史流量分析与单程序限速工具"
