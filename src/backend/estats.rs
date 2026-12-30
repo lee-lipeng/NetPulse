@@ -17,7 +17,7 @@ use windows::Win32::NetworkManagement::IpHelper::{
 };
 use windows::Win32::Networking::WinSock::IN6_ADDR;
 
-const MAX_ESTATS_CONNS_PER_TICK: usize = 64;
+pub(super) const MAX_ESTATS_CONNS_PER_TICK: usize = 64;
 const MAX_ENABLED_CACHE: usize = 512;
 
 /// 单条 TCP 连接的实时质量诊断结果。
@@ -214,9 +214,7 @@ pub fn delete_tcp_v4_connection(local: SocketAddr, remote: SocketAddr) -> bool {
 }
 
 fn build_quality(path: &TCP_ESTATS_PATH_ROD_v0, segs_out: u64) -> TcpQuality {
-    let valid_rtt = |v: u32| -> Option<u32> {
-        if v > 0 && v < 60_000 { Some(v) } else { None }
-    };
+    let valid_rtt = |v: u32| -> Option<u32> { if v > 0 && v < 60_000 { Some(v) } else { None } };
     let rtt_ms = valid_rtt(path.SmoothedRtt).or_else(|| valid_rtt(path.SampleRtt));
     let min_rtt_ms = valid_rtt(path.MinRtt);
     let retrans_pkts = path.PktsRetrans;
@@ -277,9 +275,7 @@ unsafe fn as_bytes<T>(v: &T) -> &[u8] {
 }
 
 unsafe fn as_bytes_mut<T>(v: &mut T) -> &mut [u8] {
-    unsafe {
-        std::slice::from_raw_parts_mut(v as *mut T as *mut u8, std::mem::size_of::<T>())
-    }
+    unsafe { std::slice::from_raw_parts_mut(v as *mut T as *mut u8, std::mem::size_of::<T>()) }
 }
 
 #[cfg(test)]

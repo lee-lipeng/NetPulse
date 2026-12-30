@@ -31,12 +31,15 @@ pub fn evaluate_controls(
     daily_totals: &HashMap<String, u64>,
     weekly_totals: &HashMap<String, u64>,
     monthly_totals: &HashMap<String, u64>,
-) -> (HashMap<String, QuotaStatus>, HashMap<String, EffectiveControl>) {
+) -> (
+    HashMap<String, QuotaStatus>,
+    HashMap<String, EffectiveControl>,
+) {
     let mut quota_statuses = HashMap::new();
     let mut effective_map = HashMap::new();
 
     for (exe, rule) in rules {
-        if !rule.enabled {
+        if !rule.enabled || !super::sockets::is_controllable(exe) {
             continue;
         }
 
@@ -46,7 +49,10 @@ pub fn evaluate_controls(
             up_limit: rule.up_limit,
         };
 
-        if let Some(q) = &rule.quota && q.enabled && q.limit_bytes > 0 {
+        if let Some(q) = &rule.quota
+            && q.enabled
+            && q.limit_bytes > 0
+        {
             let used = match q.period {
                 QuotaPeriod::Session => session_totals.get(exe).copied().unwrap_or(0),
                 QuotaPeriod::Daily => daily_totals.get(exe).copied().unwrap_or(0),

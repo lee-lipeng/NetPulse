@@ -270,7 +270,10 @@ mod tests {
             assert_eq!(data.len(), (size * size * 4) as usize);
 
             // 四角圆角外应完全透明
-            assert_eq!(data[3], 0, "top-left corner should be transparent at {size}px");
+            assert_eq!(
+                data[3], 0,
+                "top-left corner should be transparent at {size}px"
+            );
 
             // 图标内部应包含亮白脉搏段与翡翠信号色
             let has_white = data
@@ -299,7 +302,7 @@ mod tests {
     /// 按 `src/icon.rs` 的 4×4 超采样 SDF 渲染重新导出多分辨率 `assets/netpulse.ico`。
     /// 修改图标设计后可执行：`cargo test icon::tests::export_windows_ico_asset -- --ignored`
     #[test]
-    #[ignore]
+    #[ignore = "手动导出图标时会写入 assets 目录"]
     fn export_windows_ico_asset() {
         let sizes = [16, 24, 32, 48, 64, 128, 256];
         let ico = encode_ico(&sizes);

@@ -9,6 +9,8 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, w};
 
+pub const RELAUNCH_FLAG: &str = "--elevated-relaunch";
+
 /// 检查当前进程是否以管理员权限运行。
 pub fn is_elevated() -> bool {
     unsafe {
@@ -36,7 +38,7 @@ pub fn is_elevated() -> bool {
 pub fn relaunch_as_admin() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let exe_w = HSTRING::from(exe.as_os_str());
-    let args_w = HSTRING::from("--elevated-relaunch");
+    let args_w = HSTRING::from(RELAUNCH_FLAG);
 
     // SAFETY: 传入有效以 NUL 结尾的宽字符串句柄，由 ShellExecuteW 弹出 UAC 确认框。
     let ret = unsafe {
@@ -52,6 +54,9 @@ pub fn relaunch_as_admin() -> Result<(), String> {
     if (ret.0 as isize) > 32 {
         Ok(())
     } else {
-        Err(format!("ShellExecuteW(runas) failed with code {}", ret.0 as isize))
+        Err(format!(
+            "ShellExecuteW(runas) failed with code {}",
+            ret.0 as isize
+        ))
     }
 }

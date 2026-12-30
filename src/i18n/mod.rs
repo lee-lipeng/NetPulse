@@ -116,10 +116,7 @@ impl Lang {
     pub const ALL: &'static [Lang] = &[Lang::ZhCn, Lang::EnUs];
 
     fn index(self) -> usize {
-        LANGS
-            .iter()
-            .position(|info| info.lang == self)
-            .unwrap_or(0)
+        LANGS.iter().position(|info| info.lang == self).unwrap_or(0)
     }
 
     pub fn info(self) -> &'static LangInfo {
@@ -141,7 +138,9 @@ impl Lang {
         let norm = id.trim().to_ascii_lowercase();
         LANGS
             .iter()
-            .find(|info| info.id.eq_ignore_ascii_case(&norm) || info.aliases.contains(&norm.as_str()))
+            .find(|info| {
+                info.id.eq_ignore_ascii_case(&norm) || info.aliases.contains(&norm.as_str())
+            })
             .map(|info| info.lang)
     }
 
@@ -174,8 +173,7 @@ impl Lang {
         LANGS
             .iter()
             .find(|info| {
-                info.windows_primary.contains(&primary)
-                    && !info.windows_excluded.contains(&lang_id)
+                info.windows_primary.contains(&primary) && !info.windows_excluded.contains(&lang_id)
             })
             .map_or(Lang::EnUs, |info| info.lang)
     }
@@ -267,7 +265,12 @@ mod tests {
                 let has = key.translations().iter().any(|(l, _)| *l == lang);
                 assert!(has, "missing {:?} translation for {}", lang, key.key_name());
                 let text = key.text_in(lang);
-                assert!(!text.is_empty(), "empty {:?} text for {}", lang, key.key_name());
+                assert!(
+                    !text.is_empty(),
+                    "empty {:?} text for {}",
+                    lang,
+                    key.key_name()
+                );
                 assert_eq!(
                     extract_placeholders(text),
                     en_ph,

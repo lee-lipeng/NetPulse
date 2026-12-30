@@ -5,18 +5,22 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, GetExtendedUdpTable, GetOwnerModuleFromTcp6Entry,
     GetOwnerModuleFromTcpEntry, GetOwnerModuleFromUdp6Entry, GetOwnerModuleFromUdpEntry,
-    MIB_TCP6ROW_OWNER_MODULE, MIB_TCP6TABLE_OWNER_MODULE, MIB_TCP6TABLE_OWNER_PID,
-    MIB_TCPROW_OWNER_MODULE, MIB_TCPTABLE_OWNER_MODULE, MIB_TCPTABLE_OWNER_PID,
-    MIB_UDP6ROW_OWNER_MODULE, MIB_UDP6TABLE_OWNER_MODULE, MIB_UDP6TABLE_OWNER_PID,
-    MIB_UDPROW_OWNER_MODULE, MIB_UDPTABLE_OWNER_MODULE, MIB_UDPTABLE_OWNER_PID,
-    TCP_TABLE_OWNER_MODULE_ALL, TCP_TABLE_OWNER_PID_ALL, TCPIP_OWNER_MODULE_BASIC_INFO,
-    TCPIP_OWNER_MODULE_INFO_BASIC, UDP_TABLE_OWNER_MODULE, UDP_TABLE_OWNER_PID,
+    MIB_TCP6ROW_OWNER_MODULE, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_MODULE,
+    MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_MODULE, MIB_TCPROW_OWNER_PID,
+    MIB_TCPTABLE_OWNER_MODULE, MIB_TCPTABLE_OWNER_PID, MIB_UDP6ROW_OWNER_MODULE,
+    MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_MODULE, MIB_UDP6TABLE_OWNER_PID,
+    MIB_UDPROW_OWNER_MODULE, MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_MODULE,
+    MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_MODULE_ALL, TCP_TABLE_OWNER_PID_ALL,
+    TCPIP_OWNER_MODULE_BASIC_INFO, TCPIP_OWNER_MODULE_INFO_BASIC, UDP_TABLE_OWNER_MODULE,
+    UDP_TABLE_OWNER_PID,
 };
+use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -26,21 +30,22 @@ use super::app_meta::query_process_cmdline;
 use crate::i18n::{Lang, Tr};
 use crate::types::TcpConnState;
 
-pub const IPPROTO_TCP: u8 = 6;
-pub const IPPROTO_UDP: u8 = 17;
+pub const IPPROTO_TCP: u8 = windows::Win32::Networking::WinSock::IPPROTO_TCP.0 as u8;
+pub const IPPROTO_UDP: u8 = windows::Win32::Networking::WinSock::IPPROTO_UDP.0 as u8;
 
 /// 内核系统进程合成键（PID 4）。
 pub const SYSTEM_EXE: &str = "::system";
 /// 未能归属到具体进程的流量合成键（不参与限速）。
 pub const UNKNOWN_EXE: &str = "::unknown";
 
-const AF_INET: u32 = 2;
-const AF_INET6: u32 = 23;
-const NO_ERROR: u32 = 0;
+// 系统连接数可在探测长度和读取之间变化，有限重试后回退到 PID 表。
+const TABLE_READ_ATTEMPTS: usize = 4;
+const MAX_SERVICE_INFO_BYTES: usize = 16 * 1024;
 
 /// 判断该路径是否允许进行限速/阻断（未归属流量永远不限速，防止误伤底层包）。
 pub fn is_controllable(exe_path: &str) -> bool {
-    exe_path != UNKNOWN_EXE && !exe_path.is_empty()
+    // 只有 PID 的临时身份可能被系统复用，不能作为永久策略的键。
+    exe_path != UNKNOWN_EXE && !exe_path.is_empty() && !exe_path.starts_with("pid:")
 }
 
 /// 根据程序键生成可读显示名称。
@@ -77,6 +82,7 @@ pub struct SocketTableRow {
 }
 
 /// 一次无锁 Socket 表扫描快照。
+#[derive(Default)]
 pub struct SocketSnapshot {
     pub rows: Vec<SocketTableRow>,
     pub resolved: Vec<(u32, Option<String>)>,
@@ -89,16 +95,32 @@ pub struct SocketSnapshot {
 /// 读取系统全部 IPv4/IPv6 TCP 与 UDP 端口归属表（含服务名与 TCP 状态），并解析新出现的 PID 路径与命令行。
 ///
 /// 复用调用方已缓存的 `known_pids` 路径，避免对已解析的 LISTEN 端口每 2 秒重复 `OpenProcess`。
-pub fn query_socket_tables(known_pids: &HashMap<u32, Option<String>>) -> SocketSnapshot {
+pub fn query_socket_tables(known_pids: &HashMap<u32, Option<Arc<str>>>) -> SocketSnapshot {
     let mut rows = Vec::new();
     let mut complete = true;
-    let mut scratch = Vec::with_capacity(512);
+    let mut scratch = Vec::new();
 
     for (proto, res, label) in [
-        (IPPROTO_TCP, query_tcp_table(AF_INET, &mut scratch), "IPv4 TCP"),
-        (IPPROTO_TCP, query_tcp_table(AF_INET6, &mut scratch), "IPv6 TCP"),
-        (IPPROTO_UDP, query_udp_table(AF_INET, &mut scratch), "IPv4 UDP"),
-        (IPPROTO_UDP, query_udp_table(AF_INET6, &mut scratch), "IPv6 UDP"),
+        (
+            IPPROTO_TCP,
+            query_tcp_table(AF_INET.0.into(), &mut scratch),
+            "IPv4 TCP",
+        ),
+        (
+            IPPROTO_TCP,
+            query_tcp_table(AF_INET6.0.into(), &mut scratch),
+            "IPv6 TCP",
+        ),
+        (
+            IPPROTO_UDP,
+            query_udp_table(AF_INET.0.into(), &mut scratch),
+            "IPv4 UDP",
+        ),
+        (
+            IPPROTO_UDP,
+            query_udp_table(AF_INET6.0.into(), &mut scratch),
+            "IPv6 UDP",
+        ),
     ] {
         match res {
             Ok(found) => rows.extend(found.into_iter().map(|r| SocketTableRow {
@@ -139,7 +161,7 @@ pub fn query_socket_tables(known_pids: &HashMap<u32, Option<String>>) -> SocketS
             && row.pid != 0
         {
             let exe = if let Some(cached) = known_pids.get(&row.pid) {
-                cached.clone()
+                cached.as_deref().map(str::to_owned)
             } else if let Some(cached) = local_path_cache.get(&row.pid) {
                 cached.clone()
             } else {
@@ -210,16 +232,99 @@ fn port_from_dword(dw: u32) -> u16 {
     u16::from_be_bytes([b0, b1])
 }
 
-/// 从 `TCPIP_OWNER_MODULE_BASIC_INFO` 缓冲区解析 Windows 系统服务短名（过滤普通 `.exe` 名称）。
-unsafe fn extract_service_from_module_buf(buf: &[u8]) -> Option<String> {
-    if buf.len() < std::mem::size_of::<TCPIP_OWNER_MODULE_BASIC_INFO>() {
+/// Windows 表含 64 位字段。使用对齐的存储，并按 API 返回的实际字节数检查变长尾数组。
+struct TableBuffer {
+    words: Vec<u64>,
+    bytes: usize,
+}
+
+impl TableBuffer {
+    fn read(mut query: impl FnMut(Option<*mut c_void>, &mut u32) -> u32) -> anyhow::Result<Self> {
+        let mut words = Vec::<u64>::new();
+        let mut size = 0;
+        for _ in 0..TABLE_READ_ATTEMPTS {
+            let ptr = (!words.is_empty()).then(|| words.as_mut_ptr().cast());
+            let status = query(ptr, &mut size);
+            let bytes = size as usize;
+            if status == NO_ERROR.0 {
+                anyhow::ensure!(
+                    bytes <= std::mem::size_of_val(words.as_slice()),
+                    "Socket 表长度越界"
+                );
+                return Ok(Self { words, bytes });
+            }
+            if status != ERROR_INSUFFICIENT_BUFFER.0 || bytes == 0 {
+                return Err(std::io::Error::from_raw_os_error(status as i32).into());
+            }
+            words.resize(bytes.div_ceil(size_of::<u64>()), 0);
+        }
+        anyhow::bail!("Socket 表大小持续变化")
+    }
+
+    /// 调用方必须提供与查询类型一致的 MIB 行类型和表内偏移。
+    unsafe fn rows<T>(&self, offset: usize) -> anyhow::Result<&[T]> {
+        if self.bytes == 0 {
+            return Ok(&[]);
+        }
+        anyhow::ensure!(self.bytes >= size_of::<u32>(), "Socket 表头不完整");
+        let base = self.words.as_ptr();
+        let count = unsafe { *base.cast::<u32>() } as usize;
+        if count == 0 {
+            return Ok(&[]);
+        }
+        anyhow::ensure!(
+            offset <= self.bytes && count <= (self.bytes - offset) / size_of::<T>(),
+            "Socket 表行数越界"
+        );
+        let rows = unsafe { base.byte_add(offset).cast::<T>() };
+        anyhow::ensure!(rows.is_aligned(), "Socket 表内存未对齐");
+        Ok(unsafe { std::slice::from_raw_parts(rows, count) })
+    }
+}
+
+/// 查询服务名时复用上一条记录的对齐缓冲，容量足够时无需再次探测长度。
+fn resolve_service(
+    module: u64,
+    scratch: &mut Vec<u64>,
+    mut query: impl FnMut(*mut c_void, &mut u32) -> u32,
+) -> Option<String> {
+    if module == 0 {
         return None;
     }
-    let info = unsafe { &*(buf.as_ptr() as *const TCPIP_OWNER_MODULE_BASIC_INFO) };
-    if info.pModuleName.is_null() {
+    let mut size = std::mem::size_of_val(scratch.as_slice()) as u32;
+    let ptr = if scratch.is_empty() {
+        std::ptr::null_mut()
+    } else {
+        scratch.as_mut_ptr().cast()
+    };
+    let mut status = query(ptr, &mut size);
+    if status == ERROR_INSUFFICIENT_BUFFER.0
+        && (1..=MAX_SERVICE_INFO_BYTES).contains(&(size as usize))
+    {
+        scratch.resize((size as usize).div_ceil(size_of::<u64>()), 0);
+        status = query(scratch.as_mut_ptr().cast(), &mut size);
+    }
+    let len = size as usize;
+    if status != NO_ERROR.0
+        || len < size_of::<TCPIP_OWNER_MODULE_BASIC_INFO>()
+        || len > std::mem::size_of_val(scratch.as_slice())
+    {
         return None;
     }
-    let name = unsafe { info.pModuleName.to_string().ok()? };
+    let base = scratch.as_ptr();
+    // 只读取返回缓冲内、以 NUL 结束的 UTF-16 串，不直接解引用外部返回的字符串指针。
+    let info = unsafe { &*base.cast::<TCPIP_OWNER_MODULE_BASIC_INFO>() };
+    let offset = (info.pModuleName.0 as usize).checked_sub(base as usize)?;
+    if offset >= len || !offset.is_multiple_of(size_of::<u16>()) {
+        return None;
+    }
+    let chars = unsafe {
+        std::slice::from_raw_parts(
+            base.byte_add(offset).cast::<u16>(),
+            (len - offset) / size_of::<u16>(),
+        )
+    };
+    let name = String::from_utf16(&chars[..chars.iter().position(|&c| c == 0)?]).ok()?;
     let trimmed = name.trim();
     if trimmed.is_empty()
         || trimmed.to_ascii_lowercase().ends_with(".exe")
@@ -227,126 +332,10 @@ unsafe fn extract_service_from_module_buf(buf: &[u8]) -> Option<String> {
     {
         return None;
     }
-    Some(trimmed.to_string())
+    Some(trimmed.to_owned())
 }
 
-fn resolve_tcp_v4_service(row: &MIB_TCPROW_OWNER_MODULE, buf: &mut Vec<u8>) -> Option<String> {
-    if row.OwningModuleInfo[0] == 0 {
-        return None;
-    }
-    unsafe {
-        let mut size = 0u32;
-        let _ = GetOwnerModuleFromTcpEntry(
-            row,
-            TCPIP_OWNER_MODULE_INFO_BASIC,
-            std::ptr::null_mut(),
-            &mut size,
-        );
-        if size == 0 || size > 16 * 1024 {
-            return None;
-        }
-        buf.resize(size as usize, 0);
-        let ret = GetOwnerModuleFromTcpEntry(
-            row,
-            TCPIP_OWNER_MODULE_INFO_BASIC,
-            buf.as_mut_ptr() as *mut c_void,
-            &mut size,
-        );
-        if ret != NO_ERROR {
-            return None;
-        }
-        extract_service_from_module_buf(&buf[..size as usize])
-    }
-}
-
-fn resolve_tcp_v6_service(row: &MIB_TCP6ROW_OWNER_MODULE, buf: &mut Vec<u8>) -> Option<String> {
-    if row.OwningModuleInfo[0] == 0 {
-        return None;
-    }
-    unsafe {
-        let mut size = 0u32;
-        let _ = GetOwnerModuleFromTcp6Entry(
-            row,
-            TCPIP_OWNER_MODULE_INFO_BASIC,
-            std::ptr::null_mut(),
-            &mut size,
-        );
-        if size == 0 || size > 16 * 1024 {
-            return None;
-        }
-        buf.resize(size as usize, 0);
-        let ret = GetOwnerModuleFromTcp6Entry(
-            row,
-            TCPIP_OWNER_MODULE_INFO_BASIC,
-            buf.as_mut_ptr() as *mut c_void,
-            &mut size,
-        );
-        if ret != NO_ERROR {
-            return None;
-        }
-        extract_service_from_module_buf(&buf[..size as usize])
-    }
-}
-
-fn resolve_udp_v4_service(row: &MIB_UDPROW_OWNER_MODULE, buf: &mut Vec<u8>) -> Option<String> {
-    if row.OwningModuleInfo[0] == 0 {
-        return None;
-    }
-    unsafe {
-        let mut size = 0u32;
-        let _ = GetOwnerModuleFromUdpEntry(
-            row,
-            TCPIP_OWNER_MODULE_INFO_BASIC,
-            std::ptr::null_mut(),
-            &mut size,
-        );
-        if size == 0 || size > 16 * 1024 {
-            return None;
-        }
-        buf.resize(size as usize, 0);
-        let ret = GetOwnerModuleFromUdpEntry(
-            row,
-            TCPIP_OWNER_MODULE_INFO_BASIC,
-            buf.as_mut_ptr() as *mut c_void,
-            &mut size,
-        );
-        if ret != NO_ERROR {
-            return None;
-        }
-        extract_service_from_module_buf(&buf[..size as usize])
-    }
-}
-
-fn resolve_udp_v6_service(row: &MIB_UDP6ROW_OWNER_MODULE, buf: &mut Vec<u8>) -> Option<String> {
-    if row.OwningModuleInfo[0] == 0 {
-        return None;
-    }
-    unsafe {
-        let mut size = 0u32;
-        let _ = GetOwnerModuleFromUdp6Entry(
-            row,
-            TCPIP_OWNER_MODULE_INFO_BASIC,
-            std::ptr::null_mut(),
-            &mut size,
-        );
-        if size == 0 || size > 16 * 1024 {
-            return None;
-        }
-        buf.resize(size as usize, 0);
-        let ret = GetOwnerModuleFromUdp6Entry(
-            row,
-            TCPIP_OWNER_MODULE_INFO_BASIC,
-            buf.as_mut_ptr() as *mut c_void,
-            &mut size,
-        );
-        if ret != NO_ERROR {
-            return None;
-        }
-        extract_service_from_module_buf(&buf[..size as usize])
-    }
-}
-
-fn query_tcp_table(family: u32, scratch: &mut Vec<u8>) -> anyhow::Result<Vec<RawRow>> {
+fn query_tcp_table(family: u32, scratch: &mut Vec<u64>) -> anyhow::Result<Vec<RawRow>> {
     // 优先使用 OWNER_MODULE 表以精准拆解 svchost.exe 等宿主进程的具体服务名
     if let Ok(rows) = query_tcp_table_owner_module(family, scratch) {
         return Ok(rows);
@@ -354,29 +343,20 @@ fn query_tcp_table(family: u32, scratch: &mut Vec<u8>) -> anyhow::Result<Vec<Raw
     query_tcp_table_owner_pid(family)
 }
 
-fn query_tcp_table_owner_module(family: u32, scratch: &mut Vec<u8>) -> anyhow::Result<Vec<RawRow>> {
+fn query_tcp_table_owner_module(
+    family: u32,
+    scratch: &mut Vec<u64>,
+) -> anyhow::Result<Vec<RawRow>> {
     unsafe {
-        let mut size: u32 = 0;
-        GetExtendedTcpTable(None, &mut size, false, family, TCP_TABLE_OWNER_MODULE_ALL, 0);
-        if size == 0 {
-            return Ok(Vec::new());
-        }
-        let mut buf = vec![0u8; size as usize];
-        let ret = GetExtendedTcpTable(
-            Some(buf.as_mut_ptr() as *mut c_void),
-            &mut size,
-            false,
-            family,
-            TCP_TABLE_OWNER_MODULE_ALL,
-            0,
-        );
-        if ret != NO_ERROR {
-            anyhow::bail!("GetExtendedTcpTable(OWNER_MODULE, {family}) failed: {ret}");
-        }
+        let buf = TableBuffer::read(|data, size| {
+            GetExtendedTcpTable(data, size, false, family, TCP_TABLE_OWNER_MODULE_ALL, 0)
+        })?;
 
-        if family == AF_INET {
-            let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_MODULE);
-            let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+        if family == u32::from(AF_INET.0) {
+            let rows = buf.rows::<MIB_TCPROW_OWNER_MODULE>(std::mem::offset_of!(
+                MIB_TCPTABLE_OWNER_MODULE,
+                table
+            ))?;
             Ok(rows
                 .iter()
                 .map(|r| RawRow {
@@ -390,12 +370,16 @@ fn query_tcp_table_owner_module(family: u32, scratch: &mut Vec<u8>) -> anyhow::R
                     )),
                     owning_pid: r.dwOwningPid,
                     tcp_state: TcpConnState::from_mib(r.dwState),
-                    service_name: resolve_tcp_v4_service(r, scratch),
+                    service_name: resolve_service(r.OwningModuleInfo[0], scratch, |ptr, size| {
+                        GetOwnerModuleFromTcpEntry(r, TCPIP_OWNER_MODULE_INFO_BASIC, ptr, size)
+                    }),
                 })
                 .collect())
         } else {
-            let table = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_MODULE);
-            let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+            let rows = buf.rows::<MIB_TCP6ROW_OWNER_MODULE>(std::mem::offset_of!(
+                MIB_TCP6TABLE_OWNER_MODULE,
+                table
+            ))?;
             Ok(rows
                 .iter()
                 .map(|r| RawRow {
@@ -409,7 +393,9 @@ fn query_tcp_table_owner_module(family: u32, scratch: &mut Vec<u8>) -> anyhow::R
                     )),
                     owning_pid: r.dwOwningPid,
                     tcp_state: TcpConnState::from_mib(r.dwState),
-                    service_name: resolve_tcp_v6_service(r, scratch),
+                    service_name: resolve_service(r.OwningModuleInfo[0], scratch, |ptr, size| {
+                        GetOwnerModuleFromTcp6Entry(r, TCPIP_OWNER_MODULE_INFO_BASIC, ptr, size)
+                    }),
                 })
                 .collect())
         }
@@ -418,27 +404,15 @@ fn query_tcp_table_owner_module(family: u32, scratch: &mut Vec<u8>) -> anyhow::R
 
 fn query_tcp_table_owner_pid(family: u32) -> anyhow::Result<Vec<RawRow>> {
     unsafe {
-        let mut size: u32 = 0;
-        GetExtendedTcpTable(None, &mut size, false, family, TCP_TABLE_OWNER_PID_ALL, 0);
-        if size == 0 {
-            return Ok(Vec::new());
-        }
-        let mut buf = vec![0u8; size as usize];
-        let ret = GetExtendedTcpTable(
-            Some(buf.as_mut_ptr() as *mut c_void),
-            &mut size,
-            false,
-            family,
-            TCP_TABLE_OWNER_PID_ALL,
-            0,
-        );
-        if ret != NO_ERROR {
-            anyhow::bail!("GetExtendedTcpTable({family}) failed: {ret}");
-        }
+        let buf = TableBuffer::read(|data, size| {
+            GetExtendedTcpTable(data, size, false, family, TCP_TABLE_OWNER_PID_ALL, 0)
+        })?;
 
-        if family == AF_INET {
-            let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
-            let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+        if family == u32::from(AF_INET.0) {
+            let rows = buf.rows::<MIB_TCPROW_OWNER_PID>(std::mem::offset_of!(
+                MIB_TCPTABLE_OWNER_PID,
+                table
+            ))?;
             Ok(rows
                 .iter()
                 .map(|r| RawRow {
@@ -456,8 +430,10 @@ fn query_tcp_table_owner_pid(family: u32) -> anyhow::Result<Vec<RawRow>> {
                 })
                 .collect())
         } else {
-            let table = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
-            let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+            let rows = buf.rows::<MIB_TCP6ROW_OWNER_PID>(std::mem::offset_of!(
+                MIB_TCP6TABLE_OWNER_PID,
+                table
+            ))?;
             Ok(rows
                 .iter()
                 .map(|r| RawRow {
@@ -478,36 +454,27 @@ fn query_tcp_table_owner_pid(family: u32) -> anyhow::Result<Vec<RawRow>> {
     }
 }
 
-fn query_udp_table(family: u32, scratch: &mut Vec<u8>) -> anyhow::Result<Vec<RawRow>> {
+fn query_udp_table(family: u32, scratch: &mut Vec<u64>) -> anyhow::Result<Vec<RawRow>> {
     if let Ok(rows) = query_udp_table_owner_module(family, scratch) {
         return Ok(rows);
     }
     query_udp_table_owner_pid(family)
 }
 
-fn query_udp_table_owner_module(family: u32, scratch: &mut Vec<u8>) -> anyhow::Result<Vec<RawRow>> {
+fn query_udp_table_owner_module(
+    family: u32,
+    scratch: &mut Vec<u64>,
+) -> anyhow::Result<Vec<RawRow>> {
     unsafe {
-        let mut size: u32 = 0;
-        GetExtendedUdpTable(None, &mut size, false, family, UDP_TABLE_OWNER_MODULE, 0);
-        if size == 0 {
-            return Ok(Vec::new());
-        }
-        let mut buf = vec![0u8; size as usize];
-        let ret = GetExtendedUdpTable(
-            Some(buf.as_mut_ptr() as *mut c_void),
-            &mut size,
-            false,
-            family,
-            UDP_TABLE_OWNER_MODULE,
-            0,
-        );
-        if ret != NO_ERROR {
-            anyhow::bail!("GetExtendedUdpTable(OWNER_MODULE, {family}) failed: {ret}");
-        }
+        let buf = TableBuffer::read(|data, size| {
+            GetExtendedUdpTable(data, size, false, family, UDP_TABLE_OWNER_MODULE, 0)
+        })?;
 
-        if family == AF_INET {
-            let table = &*(buf.as_ptr() as *const MIB_UDPTABLE_OWNER_MODULE);
-            let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+        if family == u32::from(AF_INET.0) {
+            let rows = buf.rows::<MIB_UDPROW_OWNER_MODULE>(std::mem::offset_of!(
+                MIB_UDPTABLE_OWNER_MODULE,
+                table
+            ))?;
             Ok(rows
                 .iter()
                 .map(|r| RawRow {
@@ -518,12 +485,16 @@ fn query_udp_table_owner_module(family: u32, scratch: &mut Vec<u8>) -> anyhow::R
                     remote: None,
                     owning_pid: r.dwOwningPid,
                     tcp_state: TcpConnState::Unknown,
-                    service_name: resolve_udp_v4_service(r, scratch),
+                    service_name: resolve_service(r.OwningModuleInfo[0], scratch, |ptr, size| {
+                        GetOwnerModuleFromUdpEntry(r, TCPIP_OWNER_MODULE_INFO_BASIC, ptr, size)
+                    }),
                 })
                 .collect())
         } else {
-            let table = &*(buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_MODULE);
-            let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+            let rows = buf.rows::<MIB_UDP6ROW_OWNER_MODULE>(std::mem::offset_of!(
+                MIB_UDP6TABLE_OWNER_MODULE,
+                table
+            ))?;
             Ok(rows
                 .iter()
                 .map(|r| RawRow {
@@ -534,7 +505,9 @@ fn query_udp_table_owner_module(family: u32, scratch: &mut Vec<u8>) -> anyhow::R
                     remote: None,
                     owning_pid: r.dwOwningPid,
                     tcp_state: TcpConnState::Unknown,
-                    service_name: resolve_udp_v6_service(r, scratch),
+                    service_name: resolve_service(r.OwningModuleInfo[0], scratch, |ptr, size| {
+                        GetOwnerModuleFromUdp6Entry(r, TCPIP_OWNER_MODULE_INFO_BASIC, ptr, size)
+                    }),
                 })
                 .collect())
         }
@@ -543,27 +516,15 @@ fn query_udp_table_owner_module(family: u32, scratch: &mut Vec<u8>) -> anyhow::R
 
 fn query_udp_table_owner_pid(family: u32) -> anyhow::Result<Vec<RawRow>> {
     unsafe {
-        let mut size: u32 = 0;
-        GetExtendedUdpTable(None, &mut size, false, family, UDP_TABLE_OWNER_PID, 0);
-        if size == 0 {
-            return Ok(Vec::new());
-        }
-        let mut buf = vec![0u8; size as usize];
-        let ret = GetExtendedUdpTable(
-            Some(buf.as_mut_ptr() as *mut c_void),
-            &mut size,
-            false,
-            family,
-            UDP_TABLE_OWNER_PID,
-            0,
-        );
-        if ret != NO_ERROR {
-            anyhow::bail!("GetExtendedUdpTable({family}) failed: {ret}");
-        }
+        let buf = TableBuffer::read(|data, size| {
+            GetExtendedUdpTable(data, size, false, family, UDP_TABLE_OWNER_PID, 0)
+        })?;
 
-        if family == AF_INET {
-            let table = &*(buf.as_ptr() as *const MIB_UDPTABLE_OWNER_PID);
-            let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+        if family == u32::from(AF_INET.0) {
+            let rows = buf.rows::<MIB_UDPROW_OWNER_PID>(std::mem::offset_of!(
+                MIB_UDPTABLE_OWNER_PID,
+                table
+            ))?;
             Ok(rows
                 .iter()
                 .map(|r| RawRow {
@@ -578,8 +539,10 @@ fn query_udp_table_owner_pid(family: u32) -> anyhow::Result<Vec<RawRow>> {
                 })
                 .collect())
         } else {
-            let table = &*(buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID);
-            let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+            let rows = buf.rows::<MIB_UDP6ROW_OWNER_PID>(std::mem::offset_of!(
+                MIB_UDP6TABLE_OWNER_PID,
+                table
+            ))?;
             Ok(rows
                 .iter()
                 .map(|r| RawRow {
@@ -600,6 +563,54 @@ fn query_udp_table_owner_pid(family: u32) -> anyhow::Result<Vec<RawRow>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_read_retries_growth_and_rejects_invalid_counts() {
+        let mut calls = 0;
+        let buf = TableBuffer::read(|ptr, size| {
+            calls += 1;
+            if calls <= 2 {
+                *size = 8 * calls;
+                return ERROR_INSUFFICIENT_BUFFER.0;
+            }
+            unsafe {
+                *ptr.unwrap().cast::<u32>() = 100;
+            }
+            NO_ERROR.0
+        })
+        .unwrap();
+        assert_eq!(calls, 3);
+        assert!(unsafe { buf.rows::<MIB_TCPROW_OWNER_PID>(size_of::<u32>()) }.is_err());
+        assert!(
+            TableBuffer::read(|_, _| windows::Win32::Foundation::ERROR_ACCESS_DENIED.0).is_err()
+        );
+    }
+
+    #[test]
+    fn local_socket_tables_include_our_own_tcp_and_udp_endpoints() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut scratch = Vec::new();
+        let family = u32::from(AF_INET.0);
+        for rows in [
+            query_tcp_table(family, &mut scratch),
+            query_tcp_table_owner_pid(family),
+        ] {
+            assert!(rows.unwrap().iter().any(|row| {
+                row.local == listener.local_addr().unwrap()
+                    && row.owning_pid == std::process::id()
+                    && row.tcp_state == TcpConnState::Listen
+            }));
+        }
+        for rows in [
+            query_udp_table(family, &mut scratch),
+            query_udp_table_owner_pid(family),
+        ] {
+            assert!(rows.unwrap().iter().any(|row| {
+                row.local == socket.local_addr().unwrap() && row.owning_pid == std::process::id()
+            }));
+        }
+    }
 
     #[test]
     fn port_dword_conversion_matches_network_byte_order() {

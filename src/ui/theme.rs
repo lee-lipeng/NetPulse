@@ -6,7 +6,9 @@
 //! - 摒弃卡片套卡片的冗余边框，用 1px 极细发丝分割线与字号/字重对比建立清晰层次。
 //! - 统一底划线页签、高对比单色主操作按钮、5.5px 语义指示点与极简矢量图标。
 
-use eframe::egui::{self, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Style, Vec2, Visuals};
+use eframe::egui::{
+    self, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Style, Vec2, Visuals,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
@@ -46,32 +48,32 @@ impl Palette {
     /// Geist Obsidian 极简深色主题（所有面板表面严格不透明，层级清晰）。
     pub fn dark() -> Self {
         Self {
-            bg_canvas: Color32::from_rgb(10, 10, 11),          // #0A0A0B
-            bg_card: Color32::from_rgb(20, 20, 23),            // #141417（弹窗/浮层清晰抬升）
-            bg_table_header: Color32::from_rgb(15, 15, 17),    // #0F0F11
-            bg_elevated: Color32::from_rgb(28, 28, 32),        // #1C1C20
+            bg_canvas: Color32::from_rgb(10, 10, 11),       // #0A0A0B
+            bg_card: Color32::from_rgb(20, 20, 23),         // #141417（弹窗/浮层清晰抬升）
+            bg_table_header: Color32::from_rgb(15, 15, 17), // #0F0F11
+            bg_elevated: Color32::from_rgb(28, 28, 32),     // #1C1C20
             bg_segment_track: Color32::from_rgb(22, 22, 26),
             bg_segment_active: Color32::from_rgb(40, 40, 46),
             bg_row_alt: Color32::from_rgb(13, 13, 15),
             bg_hover: Color32::from_rgb(22, 22, 26),
             bg_selected: Color32::from_rgb(25, 28, 35),
-            border: Color32::from_rgb(40, 40, 45),             // #28282D
-            border_subtle: Color32::from_rgb(28, 28, 33),      // #1C1C21
-            text_primary: Color32::from_rgb(237, 237, 237),    // #EDEDED
-            text_secondary: Color32::from_rgb(154, 154, 162),  // #9A9AA2
-            text_muted: Color32::from_rgb(102, 102, 110),      // #66666E
-            primary_btn_bg: Color32::from_rgb(237, 237, 237),  // #EDEDED
-            primary_btn_fg: Color32::from_rgb(10, 10, 11),     // #0A0A0B
-            accent: Color32::from_rgb(50, 145, 255),           // #3291FF
-            accent_soft: Color32::from_rgb(18, 34, 56),        // 不透明深蓝底
-            down: Color32::from_rgb(45, 212, 191),             // #2DD4BF
+            border: Color32::from_rgb(40, 40, 45), // #28282D
+            border_subtle: Color32::from_rgb(28, 28, 33), // #1C1C21
+            text_primary: Color32::from_rgb(237, 237, 237), // #EDEDED
+            text_secondary: Color32::from_rgb(154, 154, 162), // #9A9AA2
+            text_muted: Color32::from_rgb(102, 102, 110), // #66666E
+            primary_btn_bg: Color32::from_rgb(237, 237, 237), // #EDEDED
+            primary_btn_fg: Color32::from_rgb(10, 10, 11), // #0A0A0B
+            accent: Color32::from_rgb(50, 145, 255), // #3291FF
+            accent_soft: Color32::from_rgb(18, 34, 56), // 不透明深蓝底
+            down: Color32::from_rgb(45, 212, 191), // #2DD4BF
             down_fill: Color32::from_rgba_unmultiplied(45, 212, 191, 30),
-            up: Color32::from_rgb(167, 139, 250),              // #A78BFA
+            up: Color32::from_rgb(167, 139, 250), // #A78BFA
             up_fill: Color32::from_rgba_unmultiplied(167, 139, 250, 24),
             ok: Color32::from_rgb(45, 212, 191),
-            warn: Color32::from_rgb(245, 196, 81),             // #F5C451
-            warn_accent: Color32::from_rgb(245, 158, 11),      // #F59E0B
-            warn_bg: Color32::from_rgb(29, 23, 12),            // 不透明暖深琥珀底
+            warn: Color32::from_rgb(245, 196, 81), // #F5C451
+            warn_accent: Color32::from_rgb(245, 158, 11), // #F59E0B
+            warn_bg: Color32::from_rgb(29, 23, 12), // 不透明暖深琥珀底
             warn_border: Color32::from_rgb(61, 47, 21),
             danger: Color32::from_rgb(244, 63, 94),
             danger_bg: Color32::from_rgb(43, 18, 24),
@@ -81,35 +83,35 @@ impl Palette {
     /// Geist Pure 瑞士极简浅色主题（纯白通透画布 + 1px 发丝灰线 + 高对比墨黑字）。
     pub fn light() -> Self {
         Self {
-            bg_canvas: Color32::from_rgb(255, 255, 255),       // #FFFFFF
-            bg_card: Color32::from_rgb(255, 255, 255),         // #FFFFFF
+            bg_canvas: Color32::from_rgb(255, 255, 255), // #FFFFFF
+            bg_card: Color32::from_rgb(255, 255, 255),   // #FFFFFF
             bg_table_header: Color32::from_rgb(250, 250, 250), // #FAFAFA
-            bg_elevated: Color32::from_rgb(243, 244, 246),     // #F3F4F6
+            bg_elevated: Color32::from_rgb(243, 244, 246), // #F3F4F6
             bg_segment_track: Color32::from_rgb(242, 243, 245),
             bg_segment_active: Color32::from_rgb(255, 255, 255),
             bg_row_alt: Color32::from_rgb(250, 250, 251),
-            bg_hover: Color32::from_rgb(246, 247, 249),        // 不透明柔灰悬停
-            bg_selected: Color32::from_rgb(242, 245, 249),     // 不透明冷静选中底
-            border: Color32::from_rgb(230, 232, 236),          // #E6E8EC
-            border_subtle: Color32::from_rgb(239, 240, 242),   // #EFF0F2
-            text_primary: Color32::from_rgb(17, 17, 17),       // #111111
-            text_secondary: Color32::from_rgb(85, 85, 85),     // #555555
-            text_muted: Color32::from_rgb(148, 153, 163),      // #9499A3
-            primary_btn_bg: Color32::from_rgb(17, 17, 17),     // #111111
-            primary_btn_fg: Color32::from_rgb(255, 255, 255),  // #FFFFFF
-            accent: Color32::from_rgb(0, 112, 243),            // #0070F3
-            accent_soft: Color32::from_rgb(234, 243, 255),     // 不透明浅蓝底
-            down: Color32::from_rgb(13, 148, 136),             // #0D9488
+            bg_hover: Color32::from_rgb(246, 247, 249), // 不透明柔灰悬停
+            bg_selected: Color32::from_rgb(242, 245, 249), // 不透明冷静选中底
+            border: Color32::from_rgb(230, 232, 236),   // #E6E8EC
+            border_subtle: Color32::from_rgb(239, 240, 242), // #EFF0F2
+            text_primary: Color32::from_rgb(17, 17, 17), // #111111
+            text_secondary: Color32::from_rgb(85, 85, 85), // #555555
+            text_muted: Color32::from_rgb(148, 153, 163), // #9499A3
+            primary_btn_bg: Color32::from_rgb(17, 17, 17), // #111111
+            primary_btn_fg: Color32::from_rgb(255, 255, 255), // #FFFFFF
+            accent: Color32::from_rgb(0, 112, 243),     // #0070F3
+            accent_soft: Color32::from_rgb(234, 243, 255), // 不透明浅蓝底
+            down: Color32::from_rgb(13, 148, 136),      // #0D9488
             down_fill: Color32::from_rgba_unmultiplied(13, 148, 136, 24),
-            up: Color32::from_rgb(124, 58, 237),               // #7C3AED
+            up: Color32::from_rgb(124, 58, 237), // #7C3AED
             up_fill: Color32::from_rgba_unmultiplied(124, 58, 237, 18),
             ok: Color32::from_rgb(13, 148, 136),
-            warn: Color32::from_rgb(138, 82, 0),               // 高对比深琥珀文字
-            warn_accent: Color32::from_rgb(217, 119, 6),       // 图标/指示点琥珀
-            warn_bg: Color32::from_rgb(252, 247, 236),         // #FCF7EC 100% 不透明暖杏底
-            warn_border: Color32::from_rgb(235, 217, 178),     // #EBD9B2
+            warn: Color32::from_rgb(138, 82, 0), // 高对比深琥珀文字
+            warn_accent: Color32::from_rgb(217, 119, 6), // 图标/指示点琥珀
+            warn_bg: Color32::from_rgb(252, 247, 236), // #FCF7EC 100% 不透明暖杏底
+            warn_border: Color32::from_rgb(235, 217, 178), // #EBD9B2
             danger: Color32::from_rgb(225, 29, 72),
-            danger_bg: Color32::from_rgb(254, 242, 244),       // 不透明浅红底
+            danger_bg: Color32::from_rgb(254, 242, 244), // 不透明浅红底
         }
     }
 
@@ -122,7 +124,11 @@ impl Palette {
 pub fn apply_theme(ctx: &egui::Context, dark: bool) -> Palette {
     let p = Palette::for_mode(dark);
     let mut style = Style::default();
-    let mut visuals = if dark { Visuals::dark() } else { Visuals::light() };
+    let mut visuals = if dark {
+        Visuals::dark()
+    } else {
+        Visuals::light()
+    };
 
     visuals.panel_fill = p.bg_canvas;
     visuals.window_fill = p.bg_card;
@@ -197,11 +203,15 @@ pub fn segmented_item(ui: &mut egui::Ui, selected: bool, label: &str, p: &Palett
         .corner_radius(CornerRadius::same(4))
         .min_size(Vec2::new(0.0, 22.0))
     } else {
-        egui::Button::new(egui::RichText::new(label).size(12.0).color(p.text_secondary))
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(4))
-            .min_size(Vec2::new(0.0, 22.0))
+        egui::Button::new(
+            egui::RichText::new(label)
+                .size(12.0)
+                .color(p.text_secondary),
+        )
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(4))
+        .min_size(Vec2::new(0.0, 22.0))
     };
     ui.add(btn).clicked()
 }
@@ -231,9 +241,9 @@ pub fn geist_tab_button(
     } else {
         p.text_secondary
     };
-    let galley_draw = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), FontId::proportional(12.5), fg);
+    let galley_draw =
+        ui.painter()
+            .layout_no_wrap(label.to_string(), FontId::proportional(12.5), fg);
     let text_pos = Pos2::new(
         rect.center().x - galley_draw.size().x * 0.5,
         rect.center().y - galley_draw.size().y * 0.5,
@@ -263,7 +273,9 @@ pub fn geist_filter_tab(
         None => label.to_string(),
     };
     let font = FontId::proportional(12.0);
-    let measure = ui.painter().layout_no_wrap(full, font.clone(), p.text_primary);
+    let measure = ui
+        .painter()
+        .layout_no_wrap(full, font.clone(), p.text_primary);
     let (rect, resp) =
         ui.allocate_exact_size(Vec2::new(measure.size().x + 12.0, 24.0), Sense::click());
     if resp.hovered() {
@@ -286,17 +298,19 @@ pub fn geist_filter_tab(
     let x_start = rect.left() + 6.0;
     let ty = rect.center().y - lbl_galley.size().y * 0.5;
     let lbl_w = lbl_galley.size().x;
-    ui.painter().galley(Pos2::new(x_start, ty), lbl_galley, lbl_col);
+    ui.painter()
+        .galley(Pos2::new(x_start, ty), lbl_galley, lbl_col);
 
     if let Some(n) = count_hint {
-        let cnt_galley = ui.painter().layout_no_wrap(
-            n.to_string(),
-            FontId::monospace(10.5),
+        let cnt_galley =
+            ui.painter()
+                .layout_no_wrap(n.to_string(), FontId::monospace(10.5), p.text_muted);
+        let cy = rect.center().y - cnt_galley.size().y * 0.5;
+        ui.painter().galley(
+            Pos2::new(x_start + lbl_w + 4.0, cy),
+            cnt_galley,
             p.text_muted,
         );
-        let cy = rect.center().y - cnt_galley.size().y * 0.5;
-        ui.painter()
-            .galley(Pos2::new(x_start + lbl_w + 4.0, cy), cnt_galley, p.text_muted);
     }
     resp.clicked()
 }
@@ -327,7 +341,11 @@ pub fn geist_primary_button(
 
 /// 现代胶囊切换开关（克制中性配色，开启用高对比主色）。
 pub fn toggle_pill(ui: &mut egui::Ui, value: &mut bool, label: &str, p: &Palette) -> bool {
-    let text_color = if *value { p.text_primary } else { p.text_secondary };
+    let text_color = if *value {
+        p.text_primary
+    } else {
+        p.text_secondary
+    };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(26.0, 14.0), Sense::click());
     let lbl_resp = ui.add(
         egui::Label::new(egui::RichText::new(label).size(11.5).color(text_color))
@@ -342,7 +360,11 @@ pub fn toggle_pill(ui: &mut egui::Ui, value: &mut bool, label: &str, p: &Palette
     }
 
     let track_col = if *value { p.primary_btn_bg } else { p.border };
-    let knob_col = if *value { p.primary_btn_fg } else { Color32::WHITE };
+    let knob_col = if *value {
+        p.primary_btn_fg
+    } else {
+        Color32::WHITE
+    };
     ui.painter().rect_filled(rect, 7.0, track_col);
     let knob_x = if *value {
         rect.right() - 7.0
@@ -355,7 +377,12 @@ pub fn toggle_pill(ui: &mut egui::Ui, value: &mut bool, label: &str, p: &Palette
 }
 
 /// 仅绘制现代胶囊开关本体（用于设置页和规则弹窗）。
-pub fn toggle_switch(ui: &mut egui::Ui, value: &mut bool, active_color: Color32, p: &Palette) -> bool {
+pub fn toggle_switch(
+    ui: &mut egui::Ui,
+    value: &mut bool,
+    active_color: Color32,
+    p: &Palette,
+) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(32.0, 18.0), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -424,7 +451,10 @@ pub fn paint_pin_icon(painter: &egui::Painter, center: Pos2, pinned: bool, color
             stroke,
         );
         painter.line_segment(
-            [center + Vec2::new(-0.2, -3.8), center + Vec2::new(-1.9, -0.7)],
+            [
+                center + Vec2::new(-0.2, -3.8),
+                center + Vec2::new(-1.9, -0.7),
+            ],
             stroke,
         );
         painter.line_segment(
@@ -556,9 +586,7 @@ pub fn status_dot_label(
         ui.spacing_mut().item_spacing.x = 6.0;
         let (r, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
         ui.painter().circle_filled(r.center(), 2.8, dot);
-        ui.add(
-            egui::Label::new(egui::RichText::new(text).size(11.5).color(text_color)).truncate(),
-        )
+        ui.add(egui::Label::new(egui::RichText::new(text).size(11.5).color(text_color)).truncate())
     })
     .inner
 }

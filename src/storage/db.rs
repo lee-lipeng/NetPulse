@@ -1,13 +1,13 @@
 //! SQLite 持久化引擎（WAL 模式）：
 //! - 三层流量聚合表：分钟级（近 48h）、小时级（近 90d）、天级（长期）
-//! - 支持近 1 小时、今日 24h、近 7 天、近 30 天、全部历史五种分析视图
+//! - 支持近 1 小时、今日、近 7 天、近 30 天、全部历史五种分析视图
 //! - 规则表与用户设置表持久化
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::Context;
-use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveTime, TimeZone};
+use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, NaiveTime, TimeZone};
 use rusqlite::{Connection, params};
 
 use crate::types::{
@@ -15,6 +15,22 @@ use crate::types::{
 };
 
 const SETTINGS_KEY: &str = "app_settings";
+const SECONDS_PER_HOUR: i64 = 3600;
+const MINUTE_RETENTION: ChronoDuration = ChronoDuration::hours(48);
+const HOURLY_RETENTION: ChronoDuration = ChronoDuration::days(90);
+
+/// 夏令时切换可能跳过零点或使其重复。取该日期第一个存在的本地分钟。
+fn local_day_start<Tz: TimeZone>(zone: &Tz, date: NaiveDate) -> anyhow::Result<i64> {
+    let midnight = date.and_time(NaiveTime::MIN);
+    (0..24 * 60)
+        .find_map(|minute| {
+            let local = midnight + ChronoDuration::minutes(minute);
+            zone.from_local_datetime(&local)
+                .earliest()
+                .map(|time| time.timestamp())
+        })
+        .context("无法确定本地日期起点")
+}
 
 /// 本地 SQLite 数据库封装。
 pub struct TrafficDb {
@@ -25,7 +41,8 @@ impl TrafficDb {
     /// 打开或创建磁盘上的 SQLite 数据库。
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).ok();
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("无法创建数据库目录 {}", parent.display()))?;
         }
         let conn = Connection::open(path)
             .with_context(|| format!("failed to open sqlite db at {}", path.display()))?;
@@ -37,6 +54,11 @@ impl TrafficDb {
     pub fn open_in_memory() -> anyhow::Result<Self> {
         let conn = Connection::open_in_memory()?;
         Self::init(conn)
+    }
+
+    #[cfg(test)]
+    pub fn execute_test_sql(&self, sql: &str) -> rusqlite::Result<()> {
+        self.conn.execute_batch(sql)
     }
 
     fn init(conn: Connection) -> anyhow::Result<Self> {
@@ -96,17 +118,14 @@ impl TrafficDb {
 
     /// 在单个事务内批量写入流量增量（同时更新分钟、小时、天三张表）。
     /// `deltas` 每项为 `(exe_path, app_name, down_bytes, up_bytes)`。
-    pub fn record_deltas(
+    pub fn record_deltas<'a>(
         &mut self,
         now: DateTime<Local>,
-        deltas: &[(String, String, u64, u64)],
+        deltas: impl IntoIterator<Item = (&'a str, &'a str, u64, u64)>,
     ) -> anyhow::Result<()> {
-        if deltas.is_empty() {
-            return Ok(());
-        }
         let ts = now.timestamp();
         let minute_ts = ts - ts.rem_euclid(60);
-        let hour_ts = ts - ts.rem_euclid(3600);
+        let hour_ts = ts - ts.rem_euclid(SECONDS_PER_HOUR);
         let day_key = now.format("%Y-%m-%d").to_string();
 
         let tx = self.conn.transaction()?;
@@ -137,11 +156,11 @@ impl TrafficDb {
             )?;
 
             for (exe, name, down, up) in deltas {
-                if *down == 0 && *up == 0 {
+                if down == 0 && up == 0 {
                     continue;
                 }
-                let d = *down as i64;
-                let u = *up as i64;
+                let d = i64::try_from(down)?;
+                let u = i64::try_from(up)?;
                 stmt_min.execute(params![exe, name, minute_ts, d, u])?;
                 stmt_hr.execute(params![exe, name, hour_ts, d, u])?;
                 stmt_day.execute(params![exe, name, &day_key, d, u])?;
@@ -152,27 +171,31 @@ impl TrafficDb {
     }
 
     /// 定期清理过期的细粒度分桶，避免数据库体积无限增长（天表永久保留）。
-    pub fn prune_old_buckets(&self, now: DateTime<Local>) -> anyhow::Result<()> {
-        let min_cutoff = now.timestamp() - 48 * 3600;
-        let hr_cutoff = now.timestamp() - 90 * 86400;
-        self.conn.execute(
+    pub fn prune_old_buckets(&mut self, now: DateTime<Local>) -> anyhow::Result<()> {
+        let min_cutoff = (now - MINUTE_RETENTION).timestamp();
+        let hr_cutoff = (now - HOURLY_RETENTION).timestamp();
+        let tx = self.conn.transaction()?;
+        tx.execute(
             "DELETE FROM traffic_minutely WHERE minute_ts < ?1",
             params![min_cutoff],
         )?;
-        self.conn.execute(
+        tx.execute(
             "DELETE FROM traffic_hourly WHERE hour_ts < ?1",
             params![hr_cutoff],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
     /// 清空全部历史流量统计表（保留规则与用户设置）。
-    pub fn clear_history(&self) -> anyhow::Result<()> {
-        self.conn.execute_batch(
+    pub fn clear_history(&mut self) -> anyhow::Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute_batch(
             "DELETE FROM traffic_minutely;
              DELETE FROM traffic_hourly;
              DELETE FROM traffic_daily;",
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -215,7 +238,7 @@ impl TrafficDb {
 
         let mut map: HashMap<i64, (u64, u64)> = HashMap::new();
         {
-            let mut stmt = self.conn.prepare(
+            let mut stmt = self.conn.prepare_cached(
                 "SELECT minute_ts, SUM(down_bytes), SUM(up_bytes)
                  FROM traffic_minutely
                  WHERE minute_ts >= ?1 AND minute_ts <= ?2
@@ -238,10 +261,7 @@ impl TrafficDb {
         for idx in 0..60 {
             let ts = start_min + idx * 60;
             let (d, u) = map.get(&ts).copied().unwrap_or((0, 0));
-            let dt = Local
-                .timestamp_opt(ts, 0)
-                .single()
-                .unwrap_or(now);
+            let dt = Local.timestamp_opt(ts, 0).single().unwrap_or(now);
             let label = if idx % 10 == 0 || idx == 59 {
                 dt.format("%H:%M").to_string()
             } else {
@@ -259,57 +279,64 @@ impl TrafficDb {
         Ok((buckets, apps))
     }
 
-    fn query_today(
+    fn query_today<Tz: TimeZone>(
         &self,
-        now: DateTime<Local>,
-    ) -> anyhow::Result<(Vec<HistoryBucket>, Vec<HistoryAppRow>)> {
-        let today_naive = now.date_naive().and_time(NaiveTime::MIN);
-        let start_dt = Local
-            .from_local_datetime(&today_naive)
-            .earliest()
-            .unwrap_or(now);
-        let start_hr = start_dt.timestamp() - start_dt.timestamp().rem_euclid(3600);
-        let end_hr = start_hr + 23 * 3600;
-
-        let mut map: HashMap<i64, (u64, u64)> = HashMap::new();
-        {
-            let mut stmt = self.conn.prepare(
-                "SELECT hour_ts, SUM(down_bytes), SUM(up_bytes)
-                 FROM traffic_hourly
-                 WHERE hour_ts >= ?1 AND hour_ts <= ?2
-                 GROUP BY hour_ts",
-            )?;
-            let rows = stmt.query_map(params![start_hr, end_hr], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?.max(0) as u64,
-                    r.get::<_, i64>(2)?.max(0) as u64,
-                ))
-            })?;
-            for row in rows {
-                let (ts, d, u) = row?;
-                map.insert(ts, (d, u));
-            }
-        }
-
-        let mut buckets = Vec::with_capacity(24);
-        for hr in 0..24 {
-            let ts = start_hr + hr * 3600;
-            let (d, u) = map.get(&ts).copied().unwrap_or((0, 0));
-            let label = if hr % 3 == 0 || hr == 23 {
-                format!("{hr:02}:00")
+        now: DateTime<Tz>,
+    ) -> anyhow::Result<(Vec<HistoryBucket>, Vec<HistoryAppRow>)>
+    where
+        Tz::Offset: std::fmt::Display,
+    {
+        let zone = now.timezone();
+        let date = now.date_naive();
+        let start = local_day_start(&zone, date)?;
+        let end = local_day_start(&zone, date.succ_opt().context("日期超出范围")?)?;
+        // 旧库小时桶按 UTC 整点对齐。时区偏移含半小时或 45 分钟时，直接用
+        // 最近 48 小时的分钟桶重新对齐，可避免把前一天的尾段归到今天。
+        let aligned =
+            start.rem_euclid(SECONDS_PER_HOUR) == 0 && end.rem_euclid(SECONDS_PER_HOUR) == 0;
+        let (table, column) = if aligned {
+            ("traffic_hourly", "hour_ts")
+        } else {
+            ("traffic_minutely", "minute_ts")
+        };
+        let sql = format!(
+            "SELECT ({column} - ?1) / ?3, SUM(down_bytes), SUM(up_bytes)
+            FROM {table} WHERE {column} >= ?1 AND {column} < ?2 GROUP BY 1"
+        );
+        let count = (end - start + SECONDS_PER_HOUR - 1).div_euclid(SECONDS_PER_HOUR);
+        let mut buckets = Vec::with_capacity(usize::try_from(count)?);
+        for idx in 0..count {
+            let ts = start + idx * SECONDS_PER_HOUR;
+            let from = zone.timestamp_opt(ts, 0).single().context("无效的桶起点")?;
+            let to = zone
+                .timestamp_opt((ts + SECONDS_PER_HOUR).min(end) - 1, 0)
+                .single()
+                .context("无效的桶终点")?;
+            let label = if idx % 3 == 0 || idx + 1 == count {
+                from.format("%H:%M").to_string()
             } else {
                 String::new()
             };
+            let mut full_label = format!("{} - {}", from.format("%H:%M"), to.format("%H:%M"));
+            if end - start != ChronoDuration::days(1).num_seconds() {
+                full_label.push_str(&from.format(" %:z").to_string());
+            }
             buckets.push(HistoryBucket {
                 label,
-                full_label: format!("{hr:02}:00 - {hr:02}:59"),
-                down_bytes: d,
-                up_bytes: u,
+                full_label,
+                down_bytes: 0,
+                up_bytes: 0,
             });
         }
-
-        let apps = self.query_apps_by_ts("traffic_hourly", "hour_ts", start_hr, end_hr)?;
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let mut rows = stmt.query(params![start, end, SECONDS_PER_HOUR])?;
+        while let Some(row) = rows.next()? {
+            let index: usize = row.get(0)?;
+            let bucket = buckets.get_mut(index).context("小时聚合索引超出日期范围")?;
+            bucket.down_bytes = row.get::<_, i64>(1)?.max(0) as u64;
+            bucket.up_bytes = row.get::<_, i64>(2)?.max(0) as u64;
+        }
+        let apps = self.query_apps_by_ts(table, column, start, end - 1)?;
         Ok((buckets, apps))
     }
 
@@ -325,7 +352,7 @@ impl TrafficDb {
 
         let mut map: HashMap<String, (u64, u64)> = HashMap::new();
         {
-            let mut stmt = self.conn.prepare(
+            let mut stmt = self.conn.prepare_cached(
                 "SELECT day_key, SUM(down_bytes), SUM(up_bytes)
                  FROM traffic_daily
                  WHERE day_key >= ?1 AND day_key <= ?2
@@ -370,7 +397,7 @@ impl TrafficDb {
     fn query_all_time(&self) -> anyhow::Result<(Vec<HistoryBucket>, Vec<HistoryAppRow>)> {
         let mut buckets = Vec::new();
         {
-            let mut stmt = self.conn.prepare(
+            let mut stmt = self.conn.prepare_cached(
                 "SELECT day_key, SUM(down_bytes), SUM(up_bytes)
                  FROM traffic_daily
                  GROUP BY day_key
@@ -389,7 +416,7 @@ impl TrafficDb {
             let n = raw.len();
             let step = (n / 8).max(1);
             for (idx, (k, d, u)) in raw.into_iter().enumerate() {
-                let short = if k.len() >= 10 { &k[5..10] } else { &k };
+                let short = k.get(5..10).unwrap_or(&k);
                 let label = if idx % step == 0 || idx + 1 == n {
                     short.to_string()
                 } else {
@@ -404,7 +431,7 @@ impl TrafficDb {
             }
         }
 
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT exe_path, MAX(app_name), SUM(down_bytes), SUM(up_bytes)
              FROM traffic_daily
              GROUP BY exe_path
@@ -438,7 +465,7 @@ impl TrafficDb {
              GROUP BY exe_path
              ORDER BY (SUM(down_bytes) + SUM(up_bytes)) DESC"
         );
-        let mut stmt = self.conn.prepare(&sql)?;
+        let mut stmt = self.conn.prepare_cached(&sql)?;
         let rows = stmt
             .query_map(params![start_ts, end_ts], |r| {
                 Ok(HistoryAppRow {
@@ -457,7 +484,7 @@ impl TrafficDb {
         start_key: &str,
         end_key: &str,
     ) -> anyhow::Result<Vec<HistoryAppRow>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT exe_path, MAX(app_name), SUM(down_bytes), SUM(up_bytes)
              FROM traffic_daily
              WHERE day_key >= ?1 AND day_key <= ?2
@@ -483,22 +510,14 @@ impl TrafficDb {
         period: QuotaPeriod,
         now: DateTime<Local>,
     ) -> anyhow::Result<HashMap<String, u64>> {
-        if period == QuotaPeriod::Session {
-            return Ok(HashMap::new());
-        }
-        let days = match period {
-            QuotaPeriod::Daily => 1,
-            QuotaPeriod::Weekly => 7,
-            QuotaPeriod::Monthly => 30,
-            QuotaPeriod::Session => 0,
-        };
         let today = now.date_naive();
-        let start_key = (today - ChronoDuration::days(days - 1))
-            .format("%Y-%m-%d")
-            .to_string();
+        let Some(start) = period.start_date(today) else {
+            return Ok(HashMap::new());
+        };
+        let start_key = start.format("%Y-%m-%d").to_string();
         let end_key = today.format("%Y-%m-%d").to_string();
 
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT exe_path, SUM(down_bytes + up_bytes)
              FROM traffic_daily
              WHERE day_key >= ?1 AND day_key <= ?2
@@ -517,9 +536,7 @@ impl TrafficDb {
 
     /// 读取所有已保存的单程序管控规则。
     pub fn load_rules(&self) -> anyhow::Result<HashMap<String, AppRule>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT exe_path, rule_json FROM rules")?;
+        let mut stmt = self.conn.prepare("SELECT exe_path, rule_json FROM rules")?;
         let mut rules = HashMap::new();
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         for row in rows {
@@ -568,8 +585,15 @@ impl TrafficDb {
             |r| r.get(0),
         );
         match res {
-            Ok(json) => serde_json::from_str(&json).unwrap_or_default(),
-            Err(_) => AppSettings::default(),
+            Ok(json) => serde_json::from_str(&json).unwrap_or_else(|error| {
+                tracing::warn!(%error, "界面设置解析失败，本次使用默认设置");
+                AppSettings::default()
+            }),
+            Err(rusqlite::Error::QueryReturnedNoRows) => AppSettings::default(),
+            Err(error) => {
+                tracing::warn!(%error, "界面设置读取失败，本次使用默认设置");
+                AppSettings::default()
+            }
         }
     }
 
@@ -591,22 +615,42 @@ mod tests {
     use crate::types::{QuotaAction, QuotaConfig};
 
     #[test]
+    fn today_excludes_adjacent_dates_in_non_whole_hour_time_zones() {
+        let mut db = TrafficDb::open_in_memory().unwrap();
+        for offset_minutes in [330, 345, -210] {
+            db.clear_history().unwrap();
+            let zone = chrono::FixedOffset::east_opt(offset_minutes * 60).unwrap();
+            let date = zone.with_ymd_and_hms(2025, 1, 2, 0, 0, 0).unwrap();
+            for (minute, bytes) in [(-1, 10), (0, 20), (1439, 30), (1440, 40)] {
+                let time = (date + ChronoDuration::minutes(minute)).with_timezone(&Local);
+                db.record_deltas(time, [("a.exe", "A", bytes, 0)]).unwrap();
+            }
+            let (buckets, apps) = db.query_today(date).unwrap();
+            assert_eq!(buckets.len(), 24);
+            assert_eq!(buckets[0].down_bytes, 20);
+            assert_eq!(buckets[23].down_bytes, 30);
+            assert_eq!(apps[0].down_bytes, 50);
+            assert_eq!(buckets[0].full_label, "00:00 - 00:59");
+        }
+    }
+
+    #[test]
     fn records_and_queries_all_history_ranges() {
         let mut db = TrafficDb::open_in_memory().unwrap();
-        let now = Local::now();
+        let now = Local.with_ymd_and_hms(2025, 1, 15, 12, 0, 0).unwrap();
 
         db.record_deltas(
             now,
-            &[
-                ("c:\\app\\chrome.exe".into(), "chrome.exe".into(), 2000, 500),
-                ("c:\\app\\steam.exe".into(), "steam.exe".into(), 5000, 100),
+            [
+                ("c:\\app\\chrome.exe", "chrome.exe", 2000, 500),
+                ("c:\\app\\steam.exe", "steam.exe", 5000, 100),
             ],
         )
         .unwrap();
         // 写入昨天的数据验证 7天/30天/全部
         db.record_deltas(
             now - ChronoDuration::days(1),
-            &[("c:\\app\\chrome.exe".into(), "chrome.exe".into(), 3000, 1000)],
+            [("c:\\app\\chrome.exe", "chrome.exe", 3000, 1000)],
         )
         .unwrap();
 

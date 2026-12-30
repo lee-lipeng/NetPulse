@@ -1,0 +1,6 @@
+[
+  { "amount": 200, "unit": "KB/s", "quick": false },
+  { "amount": 500, "unit": "KB/s", "quick": true },
+  { "amount": 1, "unit": "MB/s", "quick": true },
+  { "amount": 5, "unit": "MB/s", "quick": true }
+]

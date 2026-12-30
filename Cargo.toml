@@ -2,6 +2,7 @@
 name = "netpulse"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95"
 description = "轻量原生 Windows 进程级实时网络监控、路由诊断、历史流量分析与单程序限速工具"
 license = "MIT"
 readme = "README.md"
@@ -16,6 +17,7 @@ crossbeam-channel = "0.5"
 eframe = { version = "0.36.2", features = ["persistence"] }
 egui_extras = "0.36.2"
 rusqlite = { version = "0.35", features = ["bundled"] }
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tracing = "0.1"
@@ -36,11 +38,13 @@ windows = { version = "0.62.2", features = [
     "Win32_Security_Cryptography_Catalog",
     "Win32_Security_WinTrust",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_Etw",
     "Win32_System_Memory",
     "Win32_System_Performance",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Time",
     "Win32_UI_Shell",

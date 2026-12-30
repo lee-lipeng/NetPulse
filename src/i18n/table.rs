@@ -7,6 +7,14 @@ strings! {
     AppName => EnUs: "NetPulse", ZhCn: "NetPulse";
     NavMonitor => EnUs: "Live Monitor", ZhCn: "实时监控";
     NavHistory => EnUs: "History", ZhCn: "历史统计";
+    SaveRuleFailed => EnUs: "Could not save the rule. The previous rule is still active.", ZhCn: "规则保存失败，已保留原有管控状态。";
+    SaveSettingsFailed => EnUs: "Could not save preferences. Changes may be lost on exit.", ZhCn: "偏好设置保存失败，退出后可能丢失本次修改。";
+    FlushFailed => EnUs: "Traffic is pending. NetPulse will retry before exit.", ZhCn: "流量暂未写入，程序将在运行期间和退出前重试。";
+    QueryHistoryFailed => EnUs: "Could not refresh traffic history.", ZhCn: "历史流量查询失败，请重试。";
+    ClearHistoryFailed => EnUs: "Could not clear traffic history. The records were preserved.", ZhCn: "清空历史失败，原有记录已保留。";
+    QuotaRefreshFailed => EnUs: "Could not refresh quota usage. Retrying.", ZhCn: "配额用量更新失败，正在重试。";
+    BackendStopped => EnUs: "Monitoring stopped unexpectedly. Restart NetPulse.", ZhCn: "监控后台异常停止，请重启 NetPulse。";
+    DriverStopped => EnUs: "Packet capture stopped. Restart NetPulse to resume monitoring and shaping.", ZhCn: "驱动接收已停止，请重启 NetPulse 恢复监控和限速。";
     StatusSessionTotal => EnUs: "Session", ZhCn: "本次累计";
     HeroDownload => EnUs: "Download", ZhCn: "下载";
     HeroUpload => EnUs: "Upload", ZhCn: "上传";
@@ -47,7 +55,7 @@ strings! {
     SettingsSecUpdates => EnUs: "Version & Updates", ZhCn: "版本与自动更新";
     SettingAutoUpdate => EnUs: "Check for updates automatically", ZhCn: "启动时自动检查更新";
     SettingAutoUpdateDesc => EnUs: "Check GitHub Releases automatically on startup", ZhCn: "启动时自动检查 GitHub Releases 新版本";
-    SettingVersionInfo => EnUs: "NetPulse v{ver}  ·  WinDivert 2.2.2", ZhCn: "当前版本 NetPulse v{ver}  ·  WinDivert 2.2.2 驱动";
+    SettingVersionInfo => EnUs: "NetPulse v{ver}  ·  WinDivert {driver}", ZhCn: "当前版本 NetPulse v{ver}  ·  WinDivert {driver} 驱动";
     BtnCheckUpdate => EnUs: "Check for Updates", ZhCn: "检查更新";
     BtnRetry => EnUs: "Retry", ZhCn: "重试";
     BtnUpdateNow => EnUs: "Download & Install", ZhCn: "下载并安装";
@@ -191,7 +199,7 @@ strings! {
     PeriodDaily => EnUs: "Today", ZhCn: "今日";
     PeriodWeekly => EnUs: "Last 7 Days", ZhCn: "近 7 天";
     PeriodMonthly => EnUs: "Last 30 Days", ZhCn: "近 30 天";
-    RuleInvalidNumber => EnUs: "Please enter valid non-negative numbers.", ZhCn: "请输入有效的非负数值。";
+    RuleInvalidNumber => EnUs: "Use non-negative rates and a positive quota. Throttling requires at least one rate.", ZhCn: "速率须为非负数，配额须大于零。超额降速至少填写一个方向。";
     BtnSave => EnUs: "Save", ZhCn: "保存生效";
     BtnCancel => EnUs: "Cancel", ZhCn: "取消";
     BtnRemoveRule => EnUs: "Reset All", ZhCn: "移除规则";

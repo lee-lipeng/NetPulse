@@ -1,39 +1,69 @@
-//! WinDivert 网络层抓包引擎、只读回环代理旁路、令牌桶整形、Drainer 放行与 TCP RST 断连注入。
+//! WinDivert 网络层抓包引擎、只读回环代理旁路、队列放行与 TCP RST 断连注入。
 //!
 //! 关键工程约束：
 //! - 主管控句柄过滤 `!loopback`，绝不重注入回环包，避免破坏系统代理 / 安全软件 WFP 重定向。
 //! - 另开独立只读 `WINDIVERT_FLAG_SNIFF` 句柄旁路嗅探 `loopback`，只读不拦截、不重注入，
 //!   用于精准归因本地 HTTP/SOCKS5 代理流量与真实域名。
-//! - 捕获与重注入共享同一 `WinDivert<NetworkLayer>` 句柄，重注入前重算校验和。
+//! - 捕获与重注入共享同一 `WinDivert<NetworkLayer>` 句柄，仅构造新包时重算校验和。
 //! - 严守单锁纪律：任何线程同一时刻最多持有一把锁，杜绝死锁。
 
-use std::collections::VecDeque;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use chrono::Local;
+use chrono::Utc;
 use windivert::address::WinDivertAddress;
 use windivert::prelude::*;
 use windivert_sys::ChecksumFlags;
 
 use super::Shared;
 use super::flows::{FlowKey, TcpPacketMeta, TcpResetContext};
-use super::inspect::{PacketInspect, extract_dns_answers, inspect_tcp_payload};
-use super::sockets::{IPPROTO_TCP, IPPROTO_UDP, is_controllable};
+use super::inspect::{DNS_PORT, extract_dns_answers, inspect_tcp_payload};
+use super::packet::parse_ip_packet_detail;
+use super::shaping::Captured;
+use super::sockets::{IPPROTO_TCP, IPPROTO_UDP};
 
-const RECV_BUFFER_LEN: usize = 65_535;
-const DRAIN_INTERVAL: Duration = Duration::from_millis(5);
-const MAX_QUEUE_PKTS: usize = 256;
-const MAX_QUEUE_BYTES: usize = 1024 * 1024;
+const RECV_BUFFER_LEN: usize = windivert_sys::WINDIVERT_MTU_MAX as usize;
 const NETWORK_FILTER: &str = "!loopback";
 const LOOPBACK_FILTER: &str = "loopback";
+const LOOPBACK_PRIORITY: i16 = -10;
+
+// 限制连续读取失败的重试次数。主接收线程离开后释放拦截句柄，防止无人接收。
+#[derive(Default)]
+pub(super) struct ReceiveRetries(u32);
+
+impl ReceiveRetries {
+    pub(super) fn reset(&mut self) {
+        self.0 = 0;
+    }
+
+    pub(super) fn retry(&mut self, err: &WinDivertError) -> bool {
+        const MAX_FAILURES: u32 = 4;
+        if matches!(err, WinDivertError::Recv(WinDivertRecvError::NoData)) {
+            return false;
+        }
+        self.0 += 1;
+        if self.0 >= MAX_FAILURES {
+            tracing::error!("驱动连续接收失败，停止接收: {err}");
+            return false;
+        }
+        tracing::debug!("驱动接收重试: {err}");
+        std::thread::sleep(Duration::from_millis(1 << self.0));
+        true
+    }
+}
 
 /// 供 engine、drainer 与连接强制断连共享的 WinDivert 网络层句柄。
 pub struct EngineHandle(pub WinDivert<NetworkLayer>);
-unsafe impl Send for EngineHandle {}
-unsafe impl Sync for EngineHandle {}
+// WinDivert 的收发 API 支持多线程共用句柄，只有最后一个 Arc 释放时才能关闭。
+impl Drop for EngineHandle {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.close(CloseAction::Nothing) {
+            tracing::warn!("关闭网络句柄失败: {error}");
+        }
+    }
+}
 
 pub fn open_network_handle() -> Result<EngineHandle, WinDivertError> {
     Ok(EngineHandle(WinDivert::network(
@@ -43,133 +73,26 @@ pub fn open_network_handle() -> Result<EngineHandle, WinDivertError> {
     )?))
 }
 
-/// 流量方向。
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Dir {
-    Down,
-    Up,
-}
-
-pub type BucketKey = (String, Dir);
-
-/// 排队等待放行的捕获数据包及其归属元数据。
-pub struct QueuedPacket {
-    pub packet: WinDivertPacket<'static, NetworkLayer>,
-    pub pid: u32,
-    pub if_idx: u32,
-    pub flow_tuple: Option<(u8, SocketAddr, SocketAddr)>,
-    pub tcp_meta: Option<TcpPacketMeta>,
-    pub inspect: Option<PacketInspect>,
-}
-
-/// 单个 `(exe_path, direction)` 的令牌桶与待发队列。
-pub struct ShapedBucket {
-    pub tb: TokenBucket,
-    pub queue: VecDeque<QueuedPacket>,
-    pub queued_bytes: usize,
-}
-
-impl ShapedBucket {
-    pub fn new(rate: u64) -> Self {
-        Self {
-            tb: TokenBucket::new(rate),
-            queue: VecDeque::new(),
-            queued_bytes: 0,
-        }
-    }
-}
-
-/// 字节级令牌桶：支持 1 秒突发容量，持续按 `rate`（B/s）补充令牌。
-#[derive(Debug)]
-pub struct TokenBucket {
-    rate: u64,
-    capacity: f64,
-    tokens: f64,
-    last: Instant,
-}
-
-impl TokenBucket {
-    pub fn new(rate: u64) -> Self {
-        Self::new_at(rate, Instant::now())
-    }
-
-    pub fn new_at(rate: u64, now: Instant) -> Self {
-        let capacity = rate as f64;
-        Self {
-            rate,
-            capacity,
-            tokens: capacity,
-            last: now,
-        }
-    }
-
-    pub fn set_rate(&mut self, rate: u64) {
-        if rate != self.rate {
-            self.rate = rate;
-            self.capacity = rate as f64;
-            if self.tokens > self.capacity {
-                self.tokens = self.capacity;
-            }
-        }
-    }
-
-    pub fn refill(&mut self, now: Instant) {
-        let dt = now.saturating_duration_since(self.last).as_secs_f64();
-        if dt > 0.0 {
-            self.tokens = (self.tokens + dt * self.rate as f64).min(self.capacity);
-            self.last = now;
-        }
-    }
-
-    /// 尝试消耗 `n` 字节令牌。若单包尺寸大于整桶容量，则在满桶时允许通过一次防止永久卡死。
-    pub fn try_take(&mut self, n: u64) -> bool {
-        let need = n as f64;
-        if need > self.capacity {
-            if self.tokens >= self.capacity {
-                self.tokens = 0.0;
-                true
-            } else {
-                false
-            }
-        } else if self.tokens >= need {
-            self.tokens -= need;
-            true
-        } else {
-            false
-        }
-    }
-}
-
-/// 解析后的 IP + L4 头部信息（零拷贝切片引用）。
-pub struct ParsedPacket<'a> {
-    pub proto: u8,
-    pub src: SocketAddr,
-    pub dst: SocketAddr,
-    pub tcp_flags: Option<u8>,
-    pub tcp_seq: u32,
-    pub tcp_ack: u32,
-    pub payload: &'a [u8],
-}
-
 /// 主抓包与整形线程（`!loopback`）。
 pub fn run_engine(shared: Arc<Shared>, handle: Arc<EngineHandle>) {
     let divert = &handle.0;
     tracing::info!("network engine thread started");
     let mut buf = vec![0u8; RECV_BUFFER_LEN];
 
-    while shared.running.load(Ordering::Relaxed) {
+    let mut retries = ReceiveRetries::default();
+    while shared.running.load(Ordering::Acquire) {
         let packet = match divert.recv(Some(&mut buf)) {
-            Ok(p) => p,
-            Err(WinDivertError::Recv(WinDivertRecvError::NoData)) => break,
-            Err(e) => {
-                tracing::debug!("engine recv error: {e}");
-                continue;
+            Ok(p) => {
+                retries.reset();
+                p
             }
+            Err(err) if retries.retry(&err) => continue,
+            Err(_) => break,
         };
 
         // WinDivert 官方保证：未修改的 WinDivertRecv 数据包可直接原样重注入，
         // 无需每包 into_owned() 堆拷贝与软件校验和重算；仅在限速排队时按需克隆。
-        if shared.paused.load(Ordering::Relaxed) {
+        if !shared.running.load(Ordering::Acquire) || shared.paused.load(Ordering::Acquire) {
             let _ = divert.send(&packet);
             continue;
         }
@@ -182,9 +105,9 @@ pub fn run_engine(shared: Arc<Shared>, handle: Arc<EngineHandle>) {
 
 /// 只读旁路回环嗅探线程（`loopback` + `SNIFF`）：只读不拦截、不重注入，安全追踪本地代理流量。
 pub fn run_loopback_sniffer(shared: Arc<Shared>) {
-    let divert = match WinDivert::network(
+    let mut divert = match WinDivert::network(
         LOOPBACK_FILTER,
-        -10,
+        LOOPBACK_PRIORITY,
         WinDivertFlags::new().set_sniff(),
     ) {
         Ok(d) => d,
@@ -196,17 +119,18 @@ pub fn run_loopback_sniffer(shared: Arc<Shared>) {
     tracing::info!("loopback read-only sniffer started");
     let mut buf = vec![0u8; RECV_BUFFER_LEN];
 
-    while shared.running.load(Ordering::Relaxed) {
+    let mut retries = ReceiveRetries::default();
+    while shared.running.load(Ordering::Acquire) {
         let packet = match divert.recv(Some(&mut buf)) {
-            Ok(p) => p,
-            Err(WinDivertError::Recv(WinDivertRecvError::NoData)) => break,
-            Err(e) => {
-                tracing::debug!("loopback sniffer recv error: {e}");
-                continue;
+            Ok(p) => {
+                retries.reset();
+                p
             }
+            Err(err) if retries.retry(&err) => continue,
+            Err(_) => break,
         };
 
-        if shared.paused.load(Ordering::Relaxed) {
+        if !shared.running.load(Ordering::Acquire) || shared.paused.load(Ordering::Acquire) {
             continue;
         }
 
@@ -216,25 +140,26 @@ pub fn run_loopback_sniffer(shared: Arc<Shared>) {
         };
 
         // 顺带旁路提取本机 DNS 代理（如 Clash 127.0.0.1:53）返回的域名映射（含 Fake-IP）
-        if parsed.proto == IPPROTO_UDP && parsed.src.port() == 53 && !parsed.payload.is_empty() {
+        if parsed.proto == IPPROTO_UDP
+            && parsed.src.port() == DNS_PORT
+            && !parsed.payload.is_empty()
+        {
             let answers = extract_dns_answers(parsed.payload);
             if !answers.is_empty() {
-                let now_ts = Local::now().timestamp();
+                let now_ts = Utc::now().timestamp();
                 let mut domains = shared.domains.lock().unwrap();
-                for (ip, dom) in answers {
-                    domains.insert(None, ip, dom, now_ts);
-                }
+                domains.insert_answers(answers, now_ts);
             }
         }
 
         let inspect = if parsed.proto == IPPROTO_TCP && !parsed.payload.is_empty() {
-            let need = shared
-                .flows
-                .lock()
-                .unwrap()
-                .should_inspect_flow(parsed.proto, parsed.src, parsed.dst);
+            let need = shared.flows.lock().unwrap().should_inspect_flow(
+                parsed.proto,
+                parsed.src,
+                parsed.dst,
+            );
             if need {
-                inspect_tcp_payload(parsed.payload)
+                Some(inspect_tcp_payload(parsed.payload).unwrap_or_default())
             } else {
                 None
             }
@@ -242,13 +167,16 @@ pub fn run_loopback_sniffer(shared: Arc<Shared>) {
             None
         };
 
-        shared
-            .flows
-            .lock()
-            .unwrap()
-            .record_loopback_packet(parsed.proto, parsed.src, parsed.dst, len, inspect);
+        shared.flows.lock().unwrap().record_loopback_packet(
+            parsed.proto,
+            parsed.src,
+            parsed.dst,
+            len,
+            inspect,
+        );
     }
 
+    let _ = divert.close(CloseAction::Nothing);
     tracing::info!("loopback read-only sniffer exiting");
 }
 
@@ -258,10 +186,7 @@ fn handle_packet<'a>(
     packet: WinDivertPacket<'a, NetworkLayer>,
 ) {
     let outbound = packet.address.outbound();
-    let if_idx = packet.address.interface_index();
     let qpc_ts = packet.address.event_timestamp();
-    let len = packet.data.len() as u64;
-
     let (flow_tuple, tcp_meta, dns_answers, maybe_payload_inspect) =
         if let Some(p) = parse_ip_packet_detail(&packet.data) {
             let (local, remote) = if outbound {
@@ -275,7 +200,11 @@ fn handle_packet<'a>(
                 ack: p.tcp_ack,
                 timestamp_qpc: qpc_ts,
             });
-            let dns = if !outbound && p.proto == IPPROTO_UDP && p.src.port() == 53 && !p.payload.is_empty() {
+            let dns = if !outbound
+                && p.proto == IPPROTO_UDP
+                && p.src.port() == DNS_PORT
+                && !p.payload.is_empty()
+            {
                 extract_dns_answers(p.payload)
             } else {
                 Vec::new()
@@ -285,53 +214,34 @@ fn handle_packet<'a>(
             } else {
                 None
             };
-            (
-                Some((p.proto, local, remote)),
-                tcp_meta,
-                dns,
-                payload_slice,
-            )
+            (Some((p.proto, local, remote)), tcp_meta, dns, payload_slice)
         } else {
             (None, None, Vec::new(), None)
         };
 
-    // 单连接强制断连短时黑名单：快路径原子判空，常规流量零锁开销
-    if shared.has_killed_flows.load(Ordering::Acquire)
-        && let Some((proto, local, remote)) = flow_tuple
-    {
-        let mut killed = shared.killed_flows.lock().unwrap();
-        if !killed.is_empty() {
-            let now = Instant::now();
-            killed.retain(|_, exp| *exp > now);
-            if killed.is_empty() {
-                shared.has_killed_flows.store(false, Ordering::Release);
-            } else if killed.contains_key(&FlowKey::new(proto, local, remote)) {
-                return;
-            }
-        } else {
-            shared.has_killed_flows.store(false, Ordering::Release);
-        }
+    if is_disconnected(shared, flow_tuple) {
+        return;
     }
 
     if !dns_answers.is_empty() {
-        let now_ts = Local::now().timestamp();
+        let now_ts = Utc::now().timestamp();
         let mut domains = shared.domains.lock().unwrap();
-        for (ip, dom) in dns_answers {
-            domains.insert(None, ip, dom, now_ts);
-        }
+        domains.insert_answers(dns_answers, now_ts);
     }
 
     let (owner, need_inspect) = if let Some((proto, local, remote)) = flow_tuple {
         let flows = shared.flows.lock().unwrap();
         let owner = flows.lookup_owner(proto, local, remote);
-        let need = maybe_payload_inspect.is_some() && flows.should_inspect_flow(proto, local, remote);
+        let need =
+            maybe_payload_inspect.is_some() && flows.should_inspect_flow(proto, local, remote);
         (owner, need)
     } else {
         (None, false)
     };
 
     let inspect = if need_inspect {
-        maybe_payload_inspect.and_then(|(_, _, _, payload)| inspect_tcp_payload(payload))
+        maybe_payload_inspect
+            .map(|(_, _, _, payload)| inspect_tcp_payload(payload).unwrap_or_default())
     } else {
         None
     };
@@ -341,215 +251,103 @@ fn handle_packet<'a>(
         None => (0, None),
     };
 
-    let control = if shared.has_active_controls.load(Ordering::Acquire) {
-        exe_opt
-            .as_deref()
-            .filter(|e| is_controllable(e))
-            .and_then(|e| shared.effective_controls.lock().unwrap().get(e).copied())
-    } else {
-        None
+    let captured = Captured {
+        packet,
+        exe: exe_opt,
+        pid,
+        flow_tuple,
+        tcp_meta,
+        inspect,
     };
-
-    match control {
-        None => send_and_record(
-            divert,
-            shared,
-            &packet,
-            exe_opt.as_deref(),
-            pid,
-            if_idx,
-            flow_tuple,
-            outbound,
-            len,
-            tcp_meta,
-            inspect,
-        ),
-        Some(ctrl) if ctrl.blocked => {
-            // 已断网：直接丢弃数据包且不计入通过流量
+    let captured = if shared.has_active_controls.load(Ordering::Acquire) {
+        let (send, wake) = shared
+            .shaper
+            .lock()
+            .unwrap()
+            .schedule(captured, Instant::now());
+        if wake {
+            shared.notify_drainer();
         }
-        Some(ctrl) => {
-            let limit = if outbound {
-                ctrl.up_limit
-            } else {
-                ctrl.down_limit
-            };
-            match limit {
-                None => send_and_record(
-                    divert,
-                    shared,
-                    &packet,
-                    exe_opt.as_deref(),
-                    pid,
-                    if_idx,
-                    flow_tuple,
-                    outbound,
-                    len,
-                    tcp_meta,
-                    inspect,
-                ),
-                Some(0) => {
-                    // 显式 0 B/s：阻断该方向
-                }
-                Some(rate) => {
-                    let exe = exe_opt.expect("controllable rule always has exe path");
-                    let dir = if outbound { Dir::Up } else { Dir::Down };
-                    let plen = packet.data.len();
-
-                    let mut buckets = shared.buckets.lock().unwrap();
-                    let bucket = buckets
-                        .entry((exe.clone(), dir))
-                        .or_insert_with(|| ShapedBucket::new(rate));
-                    bucket.tb.set_rate(rate);
-                    bucket.tb.refill(Instant::now());
-
-                    if bucket.tb.try_take(len) {
-                        drop(buckets);
-                        send_and_record(
-                            divert,
-                            shared,
-                            &packet,
-                            Some(&exe),
-                            pid,
-                            if_idx,
-                            flow_tuple,
-                            outbound,
-                            len,
-                            tcp_meta,
-                            inspect,
-                        );
-                    } else if bucket.queue.len() < MAX_QUEUE_PKTS
-                        && bucket.queued_bytes + plen <= MAX_QUEUE_BYTES
-                    {
-                        bucket.queued_bytes += plen;
-                        bucket.queue.push_back(QueuedPacket {
-                            packet: packet.into_owned(),
-                            pid,
-                            if_idx,
-                            flow_tuple,
-                            tcp_meta,
-                            inspect,
-                        });
-                        drop(buckets);
-                        shared.notify_drainer();
-                    } else {
-                        // 队列已满：丢弃以触发 TCP 拥塞回退
-                    }
-                }
-            }
-        }
-    }
+        let Some(send) = send else { return };
+        send
+    } else {
+        captured
+    };
+    send_and_record(shared, captured, |packet| divert.send(packet).ok());
 }
 
-#[allow(clippy::too_many_arguments)]
+fn is_disconnected(shared: &Shared, tuple: Option<(u8, SocketAddr, SocketAddr)>) -> bool {
+    if !shared.has_killed_flows.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some((protocol, local, remote)) = tuple else {
+        return false;
+    };
+    let now = Instant::now();
+    let mut killed = shared.killed_flows.lock().unwrap();
+    killed.retain(|_, expires| *expires > now);
+    shared
+        .has_killed_flows
+        .store(!killed.is_empty(), Ordering::Release);
+    killed.contains_key(&FlowKey::new(protocol, local, remote))
+}
+
+/// 直通与排队共用同一条计量路径，失败和短写均不能算作已通过的流量。
 fn send_and_record(
-    divert: &WinDivert<NetworkLayer>,
     shared: &Shared,
-    packet: &WinDivertPacket<NetworkLayer>,
-    exe: Option<&str>,
-    pid: u32,
-    if_idx: u32,
-    flow_tuple: Option<(u8, SocketAddr, SocketAddr)>,
-    outbound: bool,
-    len: u64,
-    tcp_meta: Option<TcpPacketMeta>,
-    inspect: Option<PacketInspect>,
+    captured: Captured<'_>,
+    send: impl FnOnce(&WinDivertPacket<NetworkLayer>) -> Option<u32>,
 ) {
-    if divert.send(packet).is_err() {
+    let len = captured.packet.data.len() as u64;
+    if send(&captured.packet).map(u64::from) != Some(len) {
         return;
     }
-    let (down, up) = if outbound { (0, len) } else { (len, 0) };
+    let address = &captured.packet.address;
+    let (down, up) = if address.outbound() {
+        (0, len)
+    } else {
+        (len, 0)
+    };
     shared.flows.lock().unwrap().record_packet(
-        exe, pid, flow_tuple, if_idx, down, up, tcp_meta, inspect,
+        captured.exe.as_deref(),
+        captured.pid,
+        captured.flow_tuple,
+        address.interface_index(),
+        down,
+        up,
+        captured.tcp_meta,
+        captured.inspect,
     );
 }
 
-type DrainedPacketRecord = (
-    String,
-    u32,
-    u32,
-    Option<(u8, SocketAddr, SocketAddr)>,
-    u64,
-    u64,
-    Option<TcpPacketMeta>,
-    Option<PacketInspect>,
-);
-
-/// 定时补桶与排队包重注入线程（无排队包时彻底休眠于 Condvar，零 CPU 空转唤醒）。
-pub fn run_drainer(shared: Arc<Shared>, handle: Arc<EngineHandle>) {
-    let divert = &handle.0;
-    tracing::info!("drainer thread started");
-
-    while shared.running.load(Ordering::Relaxed) {
-        let now = Instant::now();
-        let paused = shared.paused.load(Ordering::Relaxed);
-        let mut to_send: Vec<WinDivertPacket<'static, NetworkLayer>> = Vec::new();
-        let mut to_record: Vec<DrainedPacketRecord> = Vec::new();
-        let mut has_remaining = false;
-
-        {
-            let mut buckets = shared.buckets.lock().unwrap();
+/// 只在有新队首、规则变化或令牌补足时唤醒。每批发送后重新检查排队期间的变化。
+pub fn run_drainer(shared: Arc<Shared>, receiver: Weak<EngineHandle>) {
+    let mut ready = Vec::new();
+    while shared.running.load(Ordering::Acquire) && receiver.strong_count() != 0 {
+        let paused = shared.paused.load(Ordering::Acquire);
+        let wait = {
+            let mut shaper = shared.shaper.lock().unwrap();
+            let wait = shaper.drain(Instant::now(), paused, &mut ready);
+            shared
+                .has_active_controls
+                .store(shaper.active(), Ordering::Release);
+            wait
+        };
+        if ready.is_empty() {
+            shared.wait_drainer(wait);
+            continue;
+        }
+        let Some(handle) = receiver.upgrade() else {
+            break;
+        };
+        for captured in ready.drain(..) {
             if paused {
-                for bucket in buckets.values_mut() {
-                    while let Some(qp) = bucket.queue.pop_front() {
-                        to_send.push(qp.packet);
-                    }
-                    bucket.queued_bytes = 0;
-                }
-            } else {
-                for ((exe, dir), bucket) in buckets.iter_mut() {
-                    if bucket.queue.is_empty() {
-                        continue;
-                    }
-                    bucket.tb.refill(now);
-                    while let Some(front) = bucket.queue.front() {
-                        let plen = front.packet.data.len();
-                        if bucket.tb.try_take(plen as u64) {
-                            let qp = bucket.queue.pop_front().unwrap();
-                            bucket.queued_bytes = bucket.queued_bytes.saturating_sub(plen);
-                            let (down, up) = match dir {
-                                Dir::Down => (plen as u64, 0),
-                                Dir::Up => (0, plen as u64),
-                            };
-                            to_record.push((
-                                exe.clone(),
-                                qp.pid,
-                                qp.if_idx,
-                                qp.flow_tuple,
-                                down,
-                                up,
-                                qp.tcp_meta,
-                                qp.inspect,
-                            ));
-                            to_send.push(qp.packet);
-                        } else {
-                            break;
-                        }
-                    }
-                    if !bucket.queue.is_empty() {
-                        has_remaining = true;
-                    }
-                }
+                let _ = handle.0.send(&captured.packet);
+            } else if !is_disconnected(&shared, captured.flow_tuple) {
+                send_and_record(&shared, captured, |packet| handle.0.send(packet).ok());
             }
-        }
-
-        for pkt in &to_send {
-            let _ = divert.send(pkt);
-        }
-        if !to_record.is_empty() {
-            let mut flows = shared.flows.lock().unwrap();
-            for (exe, pid, if_idx, tuple, down, up, tcp_meta, inspect) in to_record {
-                flows.record_packet(Some(&exe), pid, tuple, if_idx, down, up, tcp_meta, inspect);
-            }
-        }
-
-        if has_remaining {
-            std::thread::sleep(DRAIN_INTERVAL);
-        } else {
-            shared.wait_drainer();
         }
     }
-
-    tracing::info!("drainer thread exiting");
 }
 
 /// 构造并双向注入 TCP RST 包以立即终止指定 IPv4/IPv6 连接（同时通知本地内核与远端对等方）。
@@ -561,14 +359,22 @@ pub fn inject_tcp_rst(
 ) {
     // 1. 发给远端（Outbound: local -> remote）
     if ctx.out_seq != 0 || ctx.in_ack != 0 {
-        let seq = if ctx.in_ack != 0 { ctx.in_ack } else { ctx.out_seq };
+        let seq = if ctx.in_ack != 0 {
+            ctx.in_ack
+        } else {
+            ctx.out_seq
+        };
         if let Some(raw) = build_tcp_rst_bytes(local, remote, seq) {
             send_crafted_rst(&handle.0, raw, true, ctx.if_idx);
         }
     }
     // 2. 发给本机协议栈（Inbound: remote -> local）
     if ctx.in_seq != 0 || ctx.out_ack != 0 {
-        let seq = if ctx.out_ack != 0 { ctx.out_ack } else { ctx.in_seq };
+        let seq = if ctx.out_ack != 0 {
+            ctx.out_ack
+        } else {
+            ctx.in_seq
+        };
         if let Some(raw) = build_tcp_rst_bytes(remote, local, seq) {
             send_crafted_rst(&handle.0, raw, false, ctx.if_idx);
         }
@@ -629,108 +435,38 @@ fn build_tcp_rst_bytes(src: SocketAddr, dst: SocketAddr, seq: u32) -> Option<Vec
     }
 }
 
-/// 零拷贝解析 IPv4/IPv6 与 TCP/UDP 头部及有效负载切片。
-pub fn parse_ip_packet_detail(data: &[u8]) -> Option<ParsedPacket<'_>> {
-    let version = data.first()? >> 4;
-    let (proto, src_ip, dst_ip, l4) = match version {
-        4 => {
-            if data.len() < 20 {
-                return None;
-            }
-            let ihl = ((data[0] & 0x0f) as usize) * 4;
-            if ihl < 20 || data.len() < ihl {
-                return None;
-            }
-            let total_len = u16::from_be_bytes([data[2], data[3]]) as usize;
-            let end = if total_len >= ihl && total_len <= data.len() {
-                total_len
-            } else {
-                data.len()
-            };
-            (
-                data[9],
-                IpAddr::V4(Ipv4Addr::new(data[12], data[13], data[14], data[15])),
-                IpAddr::V4(Ipv4Addr::new(data[16], data[17], data[18], data[19])),
-                &data[ihl..end],
-            )
-        }
-        6 => {
-            if data.len() < 40 {
-                return None;
-            }
-            let payload_len = u16::from_be_bytes([data[4], data[5]]) as usize;
-            let end = (40 + payload_len).min(data.len());
-            (
-                data[6],
-                IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&data[8..24]).ok()?)),
-                IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&data[24..40]).ok()?)),
-                &data[40..end],
-            )
-        }
-        _ => return None,
-    };
-
-    match proto {
-        IPPROTO_TCP if l4.len() >= 20 => {
-            let sp = u16::from_be_bytes([l4[0], l4[1]]);
-            let dp = u16::from_be_bytes([l4[2], l4[3]]);
-            let seq = u32::from_be_bytes([l4[4], l4[5], l4[6], l4[7]]);
-            let ack = u32::from_be_bytes([l4[8], l4[9], l4[10], l4[11]]);
-            let data_off = ((l4[12] >> 4) as usize) * 4;
-            let flags = l4[13];
-            let payload = if data_off >= 20 && data_off <= l4.len() {
-                &l4[data_off..]
-            } else {
-                &[]
-            };
-            Some(ParsedPacket {
-                proto,
-                src: SocketAddr::new(src_ip, sp),
-                dst: SocketAddr::new(dst_ip, dp),
-                tcp_flags: Some(flags),
-                tcp_seq: seq,
-                tcp_ack: ack,
-                payload,
-            })
-        }
-        IPPROTO_UDP if l4.len() >= 8 => {
-            let sp = u16::from_be_bytes([l4[0], l4[1]]);
-            let dp = u16::from_be_bytes([l4[2], l4[3]]);
-            Some(ParsedPacket {
-                proto,
-                src: SocketAddr::new(src_ip, sp),
-                dst: SocketAddr::new(dst_ip, dp),
-                tcp_flags: None,
-                tcp_seq: 0,
-                tcp_ack: 0,
-                payload: &l4[8..],
-            })
-        }
-        _ => Some(ParsedPacket {
-            proto,
-            src: SocketAddr::new(src_ip, 0),
-            dst: SocketAddr::new(dst_ip, 0),
-            tcp_flags: None,
-            tcp_seq: 0,
-            tcp_ack: 0,
-            payload: &[],
-        }),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn token_bucket_refills_and_caps_correctly() {
-        let t0 = Instant::now();
-        let mut tb = TokenBucket::new_at(1000, t0);
-        assert!(tb.try_take(600));
-        assert!(!tb.try_take(500));
-        tb.refill(t0 + Duration::from_millis(500));
-        assert!(tb.try_take(800));
-        assert!(!tb.try_take(200));
+    fn receive_retry_stops_on_shutdown_and_repeated_errors() {
+        let mut retries = ReceiveRetries::default();
+        assert!(!retries.retry(&WinDivertError::Recv(WinDivertRecvError::NoData)));
+        let err = WinDivertError::Recv(WinDivertRecvError::InsufficientBuffer);
+        assert!(retries.retry(&err));
+        retries.reset();
+        assert!((0..8).any(|_| !retries.retry(&err)));
+    }
+
+    #[test]
+    fn only_complete_sends_reach_the_ledger() {
+        let shared = Shared::new();
+        for result in [None, Some(1), Some(48)] {
+            let captured = Captured {
+                // 仅模拟底层返回值，测试不打开驱动也不发包。
+                packet: unsafe { WinDivertPacket::<NetworkLayer>::new(vec![0; 48]) },
+                exe: Some("app".into()),
+                pid: 1,
+                flow_tuple: None,
+                tcp_meta: None,
+                inspect: None,
+            };
+            send_and_record(&shared, captured, |_| result);
+        }
+        let out = shared.flows.lock().unwrap().snapshot(&Default::default());
+        assert_eq!(out.session_total_down, 48);
+        assert_eq!(out.deltas[0].2, 48);
     }
 
     #[test]

@@ -41,10 +41,12 @@ Dark mode paired with the per-app rule dialog for configuring independent downlo
 
 ## Download & Install
 
-Grab the latest release from [GitHub Releases](https://github.com/lee-lipeng/NetPulse/releases):
+Download NetPulse from [GitHub Releases](https://github.com/lee-lipeng/NetPulse/releases).
 
 - **Windows Installer (Recommended)**: `NetPulse-vX.Y.Z-win64-setup.exe` (installs to `Program Files\NetPulse` with Start Menu shortcuts, clean uninstaller, and seamless in-app updates).
 - **Portable Archive**: `NetPulse-vX.Y.Z-win64-portable.zip` (extract and keep `netpulse.exe`, `WinDivert.dll`, and `WinDivert64.sys` in the same folder).
+
+Compare the downloaded file's SHA-256 with `SHA256SUMS.txt` using `Get-FileHash -Algorithm SHA256 <path>`. For a rebuild with the same version, exit NetPulse via the tray and run the new installer manually. In-app notifications only appear for newer versions.
 
 ## Key Features
 
@@ -53,37 +55,41 @@ Grab the latest release from [GitHub Releases](https://github.com/lee-lipeng/Net
   - Distinguishes **Direct / TUN / Local Proxy / LAN / Multicast / Loopback** traffic, identifies system proxies and local proxy cores, and supports app grouping and pinned monitoring.
 - **Domain Resolution & Connection Diagnostics**
   - Resolves destination domains via zero-copy first-packet inspection (TLS SNI, HTTP `Host`/`CONNECT`, SOCKS5), DNS response parsing, and real-time Windows `DNS-Client` ETW events (DoH compatible).
-  - Samples kernel TCP EStats RTT and retransmission rates on demand when the connection drawer is open, with one-click TCP connection termination (`SetTcpEntry` + bidirectional WinDivert RST).
+  - Displays up to 128 active connections per application, with on-demand TCP EStats sampling and TCP disconnect in full driver mode. Aggregate traffic includes all connections.
   - Splits `svchost.exe` by hosted Windows services, displays process command lines, and verifies Authenticode / Windows catalog digital signatures offline.
 - **Per-Application Bandwidth Control & Quotas**
   - Token-bucket and queued packet pacing for separate download/upload limits, footer quick-limit presets, and one-click block/unblock with confirmation.
-  - Session / Daily / Weekly / Monthly traffic quotas persisted by `.exe` path and restored automatically across restarts.
+  - Session, daily, rolling 7-day and rolling 30-day quotas (including today), saved by executable path.
 - **Native Desktop Experience & Auto-Updates**
   - Light & Dark themes, live English / Simplified Chinese switching, Win11 native rounded borderless window, system tray integration, and elevated Task Scheduler autostart.
-  - Built-in GitHub Releases update checker and one-click installer downloader (respects Windows system proxy); configurable or manual-only under Settings.
+  - GitHub Releases checks and installer downloads with size and SHA-256 verification before launch. Automatic checks can be disabled in Settings.
   - Automatically falls back to **Read-Only Degraded Mode** when started without Administrator privileges, with one-click UAC elevation in the top banner.
 
 ## Build from Source
 
 - **OS**: Windows 10 / 11 (x64)
-- **Toolchain**: Rust 1.88+ (Edition 2024, `x86_64-pc-windows-msvc`)
+- **Toolchain**: Rust 1.95+ (Edition 2024, `x86_64-pc-windows-msvc`)
 - **WinDivert**: Vendored in `vendor/windivert/WinDivert-2.2.2-A/x64` and configured automatically via `.cargo/config.toml`
 
+Run these commands from the repository root. The default tests use in-memory or temporary databases and do not require elevation.
+
 ```powershell
-# Lint with zero warnings
-cargo clippy --all-targets -- -D warnings
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
+cargo build --locked --release
 
-# Run unit tests (no Administrator privilege required)
-cargo test
+# Development mode supports read-only monitoring without elevation
+cargo run --locked
 
-# Run in development mode (starts in read-only degraded mode unless elevated)
-cargo run
+# PowerShell 7 builds and verifies the portable ZIP
+pwsh -File ./packaging/package.ps1 -PortableOnly
 
-# Build release binary (embeds UAC manifest + app icon and stages WinDivert runtime)
-cargo build --release
+# With Inno Setup 6, build both packages and the SHA-256 manifest
+pwsh -File ./packaging/package.ps1
 ```
 
-Keep `netpulse.exe`, `WinDivert.dll`, and `WinDivert64.sys` in the same directory when distributing `target/release/`.
+Compiled files go to `target/release/` and distribution packages go to `dist/`. The package version and repository URL come from Cargo metadata. See the [engineering guide (Chinese)](docs/engineering.md) for module boundaries, benchmarks and release checks.
 
 ## Security, Privacy & Anti-Cheat Notes
 

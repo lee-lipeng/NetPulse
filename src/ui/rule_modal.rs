@@ -1,21 +1,14 @@
-//! Geist 瑞士极简版单程序流量管控弹窗：
-//! - 使用原生 `egui::Modal` 居中展示，点击遮罩或按 Esc 自动关闭
-//! - 自定义无灰条弹窗头（展示程序真实图标 + 名称 + 路径 + 矢量关闭按钮）
-//! - 三张结构清晰的内嵌柔和区块卡片：开关管控 / 独立速率限制 / 流量阈值配额
-//! - 全面使用现代胶囊开关与分段选择器，零原始粗糙控件
+//! 单程序规则编辑。校验通过后才提交整条规则，取消时不修改后台状态。
 
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Sense, Stroke, Vec2};
 
 use crate::i18n::tr;
 use crate::types::{AppRule, QuotaAction, QuotaConfig, QuotaPeriod};
-use crate::ui::icons::IconCache;
+use crate::ui::assets::AppAssets;
 use crate::ui::theme::{
     Palette, geist_primary_button, segmented_frame, segmented_item, toggle_switch,
 };
-use crate::units::{
-    RateUnit, SizeUnit, format_input_number, parse_rate_input, parse_size_input,
-    sanitize_numeric_input,
-};
+use crate::units::{RATE_PRESETS, RateUnit, SizeUnit, parse_rate_input, parse_size_input};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuotaActionKind {
@@ -84,19 +77,19 @@ impl RuleModalState {
             s.blocked = rule.blocked;
             if let Some(d) = rule.down_limit {
                 let (v, u) = RateUnit::decompose(d);
-                s.down_text = format_input_number(v);
+                s.down_text = v;
                 s.down_unit = u;
             }
             if let Some(u_lim) = rule.up_limit {
                 let (v, u) = RateUnit::decompose(u_lim);
-                s.up_text = format_input_number(v);
+                s.up_text = v;
                 s.up_unit = u;
             }
             if let Some(q) = &rule.quota {
                 s.quota_enabled = q.enabled;
                 s.quota_period = q.period;
                 let (sv, su) = SizeUnit::decompose(q.limit_bytes);
-                s.quota_size_text = format_input_number(sv);
+                s.quota_size_text = sv;
                 s.quota_size_unit = su;
                 match q.action {
                     QuotaAction::AlertOnly => s.quota_action_kind = QuotaActionKind::AlertOnly,
@@ -108,14 +101,14 @@ impl RuleModalState {
                         s.quota_action_kind = QuotaActionKind::Throttle;
                         if let Some(d) = down_limit {
                             let (v, u) = RateUnit::decompose(d);
-                            s.quota_down_text = format_input_number(v);
+                            s.quota_down_text = v;
                             s.quota_down_unit = u;
                         } else {
                             s.quota_down_text.clear();
                         }
                         if let Some(ul) = up_limit {
                             let (v, u) = RateUnit::decompose(ul);
-                            s.quota_up_text = format_input_number(v);
+                            s.quota_up_text = v;
                             s.quota_up_unit = u;
                         } else {
                             s.quota_up_text.clear();
@@ -130,7 +123,7 @@ impl RuleModalState {
     pub fn show(
         &mut self,
         ctx: &egui::Context,
-        icons: &mut IconCache,
+        icons: &mut AppAssets,
         p: &Palette,
     ) -> RuleModalOutcome {
         let mut outcome = RuleModalOutcome::Open;
@@ -220,263 +213,11 @@ impl RuleModalState {
                 let need_scroll = screen.height() < 680.0;
                 let fixed_scroll_h = (screen.height() - 185.0).max(220.0);
                 let mut render_body = |ui: &mut egui::Ui| {
-                // 区块 1：基础开关卡片（启用规则 + 一键断网）
-                section_card(p, false).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    setting_switch_row(
-                        ui,
-                        tr!(RuleEnableSwitch),
-                        tr!(RuleEnableDesc),
-                        &mut self.enabled,
-                        p.accent,
-                        p,
-                    );
-                    ui.add_space(6.0);
-                    thin_divider(ui, p);
-                    ui.add_space(6.0);
-                    setting_switch_row(
-                        ui,
-                        tr!(RuleBlockAll),
-                        tr!(RuleBlockDesc),
-                        &mut self.blocked,
-                        p.danger,
-                        p,
-                    );
-                });
-
-                ui.add_space(10.0);
-
-                // 区块 2：独立速率限制卡片（下载 / 上传双列并排 + 快捷预设）
-                section_card(p, self.blocked).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(tr!(RuleSpeedSection))
-                                .strong()
-                                .size(12.5)
-                                .color(p.text_primary),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(tr!(RuleUnlimitedHint))
-                                    .size(10.5)
-                                    .color(p.text_muted),
-                            );
-                        });
-                    });
-
-                    ui.add_space(8.0);
-
-                    ui.add_enabled_ui(!self.blocked, |ui| {
-                        ui.columns(2, |cols| {
-                            rate_input_box(
-                                &mut cols[0],
-                                tr!(RuleDownLimit),
-                                p.down,
-                                &mut self.down_text,
-                                &mut self.down_unit,
-                                "modal_down_unit",
-                                p,
-                            );
-                            rate_input_box(
-                                &mut cols[1],
-                                tr!(RuleUpLimit),
-                                p.up,
-                                &mut self.up_text,
-                                &mut self.up_unit,
-                                "modal_up_unit",
-                                p,
-                            );
-                        });
-
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            for (label, text, unit) in [
-                                ("200 KB/s", "200", RateUnit::KBps),
-                                ("500 KB/s", "500", RateUnit::KBps),
-                                ("1 MB/s", "1", RateUnit::MBps),
-                                ("5 MB/s", "5", RateUnit::MBps),
-                                (tr!(QuickLimitUnlimited), "", RateUnit::MBps),
-                            ] {
-                                let is_cur = self.down_text == text
-                                    && (text.is_empty() || self.down_unit == unit);
-                                let btn = egui::Button::new(
-                                    RichText::new(label).size(11.0).color(if is_cur {
-                                        p.accent
-                                    } else {
-                                        p.text_secondary
-                                    }),
-                                )
-                                .fill(if is_cur { p.accent_soft } else { p.bg_card })
-                                .stroke(Stroke::new(
-                                    0.9,
-                                    if is_cur { p.accent } else { p.border },
-                                ))
-                                .corner_radius(CornerRadius::same(6));
-                                if ui.add(btn).clicked() {
-                                    self.down_text = text.to_string();
-                                    self.down_unit = unit;
-                                }
-                            }
-                        });
-                    });
-                });
-
-                ui.add_space(10.0);
-
-                // 区块 3：流量阈值配额卡片
-                section_card(p, false).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(tr!(RuleQuotaSection))
-                                .strong()
-                                .size(12.5)
-                                .color(p.text_primary),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            toggle_switch(ui, &mut self.quota_enabled, p.accent, p);
-                            ui.label(
-                                RichText::new(tr!(RuleQuotaEnable))
-                                    .size(11.5)
-                                    .color(p.text_secondary),
-                            );
-                        });
-                    });
-
-                    if self.quota_enabled {
-                        ui.add_space(10.0);
-                        thin_divider(ui, p);
-                        ui.add_space(8.0);
-
-                        // 周期分段选择
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(tr!(RuleQuotaPeriod))
-                                    .size(11.5)
-                                    .color(p.text_secondary),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                segmented_frame(p).show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 2.0;
-                                        for per in QuotaPeriod::ALL {
-                                            if segmented_item(
-                                                ui,
-                                                self.quota_period == per,
-                                                period_label(per),
-                                                p,
-                                            ) {
-                                                self.quota_period = per;
-                                            }
-                                        }
-                                    });
-                                });
-                            });
-                        });
-
-                        ui.add_space(8.0);
-
-                        // 阈值上限输入 + MB/GB 分段切换
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(tr!(RuleQuotaLimit))
-                                    .size(11.5)
-                                    .color(p.text_secondary),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                segmented_frame(p).show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 2.0;
-                                        for u in SizeUnit::ALL {
-                                            if segmented_item(
-                                                ui,
-                                                self.quota_size_unit == u,
-                                                u.label(),
-                                                p,
-                                            ) {
-                                                self.quota_size_unit = u;
-                                            }
-                                        }
-                                    });
-                                });
-                                egui::Frame::NONE
-                                    .fill(p.bg_canvas)
-                                    .stroke(Stroke::new(1.0, p.border))
-                                    .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(egui::Margin::symmetric(8, 4))
-                                    .show(ui, |ui| {
-                                        let resp = ui.add(
-                                            egui::TextEdit::singleline(&mut self.quota_size_text)
-                                                .frame(egui::Frame::NONE)
-                                                .desired_width(88.0),
-                                        );
-                                        if resp.changed() {
-                                            self.quota_size_text =
-                                                sanitize_numeric_input(&self.quota_size_text);
-                                        }
-                                    });
-                            });
-                        });
-
-                        ui.add_space(8.0);
-
-                        // 超额后动作分段选择
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(tr!(RuleQuotaAction))
-                                    .size(11.5)
-                                    .color(p.text_secondary),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                segmented_frame(p).show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 2.0;
-                                        for (kind, label) in [
-                                            (QuotaActionKind::AlertOnly, tr!(RuleQuotaActionAlert)),
-                                            (QuotaActionKind::Throttle, tr!(RuleQuotaActionThrottle)),
-                                            (QuotaActionKind::Block, tr!(RuleQuotaActionBlock)),
-                                        ] {
-                                            if segmented_item(
-                                                ui,
-                                                self.quota_action_kind == kind,
-                                                label,
-                                                p,
-                                            ) {
-                                                self.quota_action_kind = kind;
-                                            }
-                                        }
-                                    });
-                                });
-                            });
-                        });
-
-                        if self.quota_action_kind == QuotaActionKind::Throttle {
-                            ui.add_space(8.0);
-                            ui.columns(2, |cols| {
-                                rate_input_box(
-                                    &mut cols[0],
-                                    tr!(RuleQuotaThrottleDown),
-                                    p.down,
-                                    &mut self.quota_down_text,
-                                    &mut self.quota_down_unit,
-                                    "modal_q_down_u",
-                                    p,
-                                );
-                                rate_input_box(
-                                    &mut cols[1],
-                                    tr!(RuleQuotaThrottleUp),
-                                    p.up,
-                                    &mut self.quota_up_text,
-                                    &mut self.quota_up_unit,
-                                    "modal_q_up_u",
-                                    p,
-                                );
-                            });
-                        }
-                    }
-                });
+                    self.control_switches(ui, p);
+                    ui.add_space(10.0);
+                    self.rate_limits(ui, p);
+                    ui.add_space(10.0);
+                    self.quota(ui, p);
                 };
 
                 if need_scroll {
@@ -516,13 +257,8 @@ impl RuleModalState {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if geist_primary_button(
-                            ui,
-                            tr!(BtnSave),
-                            Vec2::new(88.0, 30.0),
-                            p,
-                        )
-                        .clicked()
+                        if geist_primary_button(ui, tr!(BtnSave), Vec2::new(88.0, 30.0), p)
+                            .clicked()
                         {
                             match self.build_rule() {
                                 Ok(rule) => outcome = RuleModalOutcome::Save(rule),
@@ -555,6 +291,255 @@ impl RuleModalState {
         outcome
     }
 
+    fn control_switches(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        section_card(p, false).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            setting_switch_row(
+                ui,
+                tr!(RuleEnableSwitch),
+                tr!(RuleEnableDesc),
+                &mut self.enabled,
+                p.accent,
+                p,
+            );
+            ui.add_space(6.0);
+            thin_divider(ui, p);
+            ui.add_space(6.0);
+            setting_switch_row(
+                ui,
+                tr!(RuleBlockAll),
+                tr!(RuleBlockDesc),
+                &mut self.blocked,
+                p.danger,
+                p,
+            );
+        });
+    }
+
+    fn rate_limits(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        section_card(p, self.blocked).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(tr!(RuleSpeedSection))
+                        .strong()
+                        .size(12.5)
+                        .color(p.text_primary),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(tr!(RuleUnlimitedHint))
+                            .size(10.5)
+                            .color(p.text_muted),
+                    );
+                });
+            });
+
+            ui.add_space(8.0);
+
+            ui.add_enabled_ui(!self.blocked, |ui| {
+                ui.columns(2, |cols| {
+                    rate_input_box(
+                        &mut cols[0],
+                        tr!(RuleDownLimit),
+                        p.down,
+                        &mut self.down_text,
+                        &mut self.down_unit,
+                        "modal_down_unit",
+                        p,
+                    );
+                    rate_input_box(
+                        &mut cols[1],
+                        tr!(RuleUpLimit),
+                        p.up,
+                        &mut self.up_text,
+                        &mut self.up_unit,
+                        "modal_up_unit",
+                        p,
+                    );
+                });
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let presets = RATE_PRESETS.iter().map(|preset| {
+                        let text = preset.amount.to_string();
+                        (format!("{text} {}", preset.unit.label()), text, preset.unit)
+                    });
+                    let unlimited = (
+                        tr!(QuickLimitUnlimited).to_owned(),
+                        String::new(),
+                        RateUnit::MBps,
+                    );
+                    for (label, text, unit) in presets.chain([unlimited]) {
+                        let is_cur =
+                            self.down_text == text && (text.is_empty() || self.down_unit == unit);
+                        let btn =
+                            egui::Button::new(RichText::new(label).size(11.0).color(if is_cur {
+                                p.accent
+                            } else {
+                                p.text_secondary
+                            }))
+                            .fill(if is_cur { p.accent_soft } else { p.bg_card })
+                            .stroke(Stroke::new(0.9, if is_cur { p.accent } else { p.border }))
+                            .corner_radius(CornerRadius::same(6));
+                        if ui.add(btn).clicked() {
+                            self.down_text = text;
+                            self.down_unit = unit;
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    fn quota(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        section_card(p, false).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(tr!(RuleQuotaSection))
+                        .strong()
+                        .size(12.5)
+                        .color(p.text_primary),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    toggle_switch(ui, &mut self.quota_enabled, p.accent, p);
+                    ui.label(
+                        RichText::new(tr!(RuleQuotaEnable))
+                            .size(11.5)
+                            .color(p.text_secondary),
+                    );
+                });
+            });
+
+            if self.quota_enabled {
+                ui.add_space(10.0);
+                thin_divider(ui, p);
+                ui.add_space(8.0);
+
+                // 周期分段选择
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(tr!(RuleQuotaPeriod))
+                            .size(11.5)
+                            .color(p.text_secondary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        segmented_frame(p).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                for per in QuotaPeriod::ALL {
+                                    if segmented_item(
+                                        ui,
+                                        self.quota_period == per,
+                                        period_label(per),
+                                        p,
+                                    ) {
+                                        self.quota_period = per;
+                                    }
+                                }
+                            });
+                        });
+                    });
+                });
+
+                ui.add_space(8.0);
+
+                self.quota_limit(ui, p);
+                self.quota_action(ui, p);
+            }
+        });
+    }
+
+    fn quota_limit(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        // 阈值上限输入 + MB/GB 分段切换
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(tr!(RuleQuotaLimit))
+                    .size(11.5)
+                    .color(p.text_secondary),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                segmented_frame(p).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for u in SizeUnit::ALL {
+                            if segmented_item(ui, self.quota_size_unit == u, u.label(), p) {
+                                self.quota_size_unit = u;
+                            }
+                        }
+                    });
+                });
+                egui::Frame::NONE
+                    .fill(p.bg_canvas)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.quota_size_text)
+                                .frame(egui::Frame::NONE)
+                                .desired_width(88.0),
+                        );
+                    });
+            });
+        });
+
+        ui.add_space(8.0);
+    }
+
+    fn quota_action(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        // 超额后动作分段选择
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(tr!(RuleQuotaAction))
+                    .size(11.5)
+                    .color(p.text_secondary),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                segmented_frame(p).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for (kind, label) in [
+                            (QuotaActionKind::AlertOnly, tr!(RuleQuotaActionAlert)),
+                            (QuotaActionKind::Throttle, tr!(RuleQuotaActionThrottle)),
+                            (QuotaActionKind::Block, tr!(RuleQuotaActionBlock)),
+                        ] {
+                            if segmented_item(ui, self.quota_action_kind == kind, label, p) {
+                                self.quota_action_kind = kind;
+                            }
+                        }
+                    });
+                });
+            });
+        });
+
+        if self.quota_action_kind == QuotaActionKind::Throttle {
+            ui.add_space(8.0);
+            ui.columns(2, |cols| {
+                rate_input_box(
+                    &mut cols[0],
+                    tr!(RuleQuotaThrottleDown),
+                    p.down,
+                    &mut self.quota_down_text,
+                    &mut self.quota_down_unit,
+                    "modal_q_down_u",
+                    p,
+                );
+                rate_input_box(
+                    &mut cols[1],
+                    tr!(RuleQuotaThrottleUp),
+                    p.up,
+                    &mut self.quota_up_text,
+                    &mut self.quota_up_unit,
+                    "modal_q_up_u",
+                    p,
+                );
+            });
+        }
+    }
+
     fn build_rule(&self) -> Result<AppRule, ()> {
         let down_limit = parse_rate_input(&self.down_text, self.down_unit)?;
         let up_limit = parse_rate_input(&self.up_text, self.up_unit)?;
@@ -567,6 +552,9 @@ impl RuleModalState {
                 QuotaActionKind::Throttle => {
                     let qd = parse_rate_input(&self.quota_down_text, self.quota_down_unit)?;
                     let qu = parse_rate_input(&self.quota_up_text, self.quota_up_unit)?;
+                    if qd.is_none() && qu.is_none() {
+                        return Err(());
+                    }
                     QuotaAction::Throttle {
                         down_limit: qd,
                         up_limit: qu,
@@ -596,7 +584,11 @@ impl RuleModalState {
 
 fn section_card(p: &Palette, dimmed: bool) -> egui::Frame {
     egui::Frame::NONE
-        .fill(if dimmed { p.bg_row_alt } else { p.bg_table_header })
+        .fill(if dimmed {
+            p.bg_row_alt
+        } else {
+            p.bg_table_header
+        })
         .stroke(Stroke::new(1.0, p.border_subtle))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(egui::Margin::symmetric(12, 10))
@@ -618,7 +610,12 @@ fn setting_switch_row(
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(RichText::new(title).strong().size(12.5).color(p.text_primary));
+            ui.label(
+                RichText::new(title)
+                    .strong()
+                    .size(12.5)
+                    .color(p.text_primary),
+            );
             ui.label(RichText::new(desc).size(11.0).color(p.text_muted));
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -646,18 +643,19 @@ fn rate_input_box(
             .inner_margin(egui::Margin::symmetric(8, 4))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let resp = ui.add(
+                    ui.add(
                         egui::TextEdit::singleline(text)
                             .frame(egui::Frame::NONE)
                             .desired_width(92.0)
                             .hint_text("∞"),
                     );
-                    if resp.changed() {
-                        *text = sanitize_numeric_input(text);
-                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         egui::ComboBox::from_id_salt(id)
-                            .selected_text(RichText::new(unit.label()).size(11.5).color(p.text_secondary))
+                            .selected_text(
+                                RichText::new(unit.label())
+                                    .size(11.5)
+                                    .color(p.text_secondary),
+                            )
                             .width(56.0)
                             .show_ui(ui, |ui| {
                                 for u in RateUnit::ALL {
@@ -676,5 +674,33 @@ pub fn period_label(period: QuotaPeriod) -> &'static str {
         QuotaPeriod::Daily => tr!(PeriodDaily),
         QuotaPeriod::Weekly => tr!(PeriodWeekly),
         QuotaPeriod::Monthly => tr!(PeriodMonthly),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editing_an_existing_rule_preserves_all_limits() {
+        let mut rule = AppRule::new("Demo.exe");
+        rule.down_limit = Some(1);
+        rule.up_limit = Some(0);
+        rule.quota = Some(QuotaConfig {
+            enabled: true,
+            period: QuotaPeriod::Weekly,
+            limit_bytes: 1_073_741_841,
+            action: QuotaAction::Throttle {
+                down_limit: Some(1_048_581),
+                up_limit: None,
+            },
+        });
+        let mut state = RuleModalState::new("Demo.exe".into(), "Demo".into(), Some(&rule));
+        assert_eq!(state.build_rule(), Ok(rule));
+        state.quota_down_text.clear();
+        assert!(state.build_rule().is_err());
+        state.quota_enabled = false;
+        state.down_text = "-1".into();
+        assert!(state.build_rule().is_err());
     }
 }

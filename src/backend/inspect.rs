@@ -6,11 +6,19 @@
 //! - SOCKS5 握手与域名目标请求（`ATYP = 0x03`）
 //! - 标准 DNS 响应（A / AAAA / CNAME 压缩指针安全解码）
 
-use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::collections::{BTreeSet, HashMap};
+use std::hash::Hash;
+use std::net::IpAddr;
+use std::sync::Arc;
+
+mod dns;
+pub(super) use dns::extract_dns_answers;
+
+pub(super) const DNS_PORT: u16 = 53;
+const HTTP_HEADER_BUDGET: usize = 1024;
 
 /// 单包协议嗅探结果。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PacketInspect {
     /// 提取到的目标域名（SNI / HTTP Host / CONNECT / SOCKS5 域名）。
     pub domain: Option<String>,
@@ -52,7 +60,9 @@ pub fn extract_tls_sni(data: &[u8]) -> Option<String> {
     if hs.len() < 4 + 2 + 32 + 1 || hs[0] != 0x01 {
         return None;
     }
-    let mut pos = 4 + 2 + 32; // skip header + client_version + random
+    let declared = u32::from_be_bytes([0, hs[1], hs[2], hs[3]]) as usize;
+    let hs = &hs[..hs.len().min(4 + declared)];
+    let mut pos = 4 + 2 + 32; // 跳过握手头、版本与随机字段
 
     // Session ID
     let sid_len = *hs.get(pos)? as usize;
@@ -86,7 +96,8 @@ pub fn extract_tls_sni(data: &[u8]) -> Option<String> {
             let ext = &hs[pos..pos + ext_len];
             if ext.len() >= 5 && ext[2] == 0x00 {
                 let name_len = u16::from_be_bytes([ext[3], ext[4]]) as usize;
-                if 5 + name_len <= ext.len() {
+                let list_len = u16::from_be_bytes([ext[0], ext[1]]) as usize;
+                if list_len + 2 == ext.len() && 5 + name_len <= ext.len() {
                     let raw = std::str::from_utf8(&ext[5..5 + name_len]).ok()?;
                     return sanitize_domain(raw);
                 }
@@ -100,13 +111,23 @@ pub fn extract_tls_sni(data: &[u8]) -> Option<String> {
 
 /// 嗅探 HTTP 代理请求（`CONNECT` / 绝对 URL）或标准明文 HTTP `Host` 请求头。
 pub fn extract_http_inspect(data: &[u8]) -> Option<PacketInspect> {
-    let sample = &data[..data.len().min(1024)];
-    let text = std::str::from_utf8(sample).ok()?;
-    let first_line = text.lines().next()?.trim();
+    if !data.first()?.is_ascii_uppercase() {
+        return None;
+    }
+    // 按字节逐行读取完整请求头，避免把二进制请求体当成 UTF-8 或把截断的 Host 当作域名。
+    let sample = &data[..data.len().min(HTTP_HEADER_BUDGET)];
+    let mut lines = sample
+        .split_inclusive(|&b| b == b'\n')
+        .take_while(|line| line.ends_with(b"\n"));
+    let first_line = std::str::from_utf8(lines.next()?).ok()?.trim();
 
     // 1. HTTP 隧道代理：CONNECT github.com:443 HTTP/1.1
     if let Some(rest) = first_line.strip_prefix("CONNECT ") {
-        let target = rest.split_whitespace().next()?;
+        let mut parts = rest.split_whitespace();
+        let target = parts.next()?;
+        if !parts.next()?.starts_with("HTTP/") {
+            return None;
+        }
         let host = strip_host_port(target);
         return Some(PacketInspect {
             domain: sanitize_domain(host),
@@ -136,13 +157,16 @@ pub fn extract_http_inspect(data: &[u8]) -> Option<PacketInspect> {
         .or_else(|| uri.strip_prefix("https://"))
     {
         is_proxy = true;
-        let authority = after_scheme.split('/').next().unwrap_or("");
+        let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
         domain = sanitize_domain(strip_host_port(authority));
     }
 
     if domain.is_none() {
-        for line in text.lines().skip(1) {
-            if line.is_empty() {
+        for raw in lines {
+            let Ok(line) = std::str::from_utf8(raw) else {
+                continue;
+            };
+            if line.trim().is_empty() {
                 break;
             }
             if let Some((k, v)) = line.split_once(':')
@@ -173,10 +197,7 @@ pub fn extract_socks5_inspect(data: &[u8]) -> Option<PacketInspect> {
     // 1. SOCKS5 认证协商包：[0x05, NMETHODS, METHODS...]
     if data.len() >= 3 && data.len() <= 18 {
         let n = data[1] as usize;
-        if n >= 1
-            && data.len() == 2 + n
-            && data[2..].iter().all(|&m| m <= 0x09 || m == 0x80)
-        {
+        if n >= 1 && data.len() == 2 + n && data[2..].iter().all(|&m| m <= 0x09 || m == 0x80) {
             return Some(PacketInspect {
                 domain: None,
                 is_proxy_protocol: true,
@@ -216,123 +237,6 @@ pub fn extract_socks5_inspect(data: &[u8]) -> Option<PacketInspect> {
     None
 }
 
-/// 解析标准 DNS 响应包（UDP 负载），返回 `(IP, 查询域名)` 列表。
-pub fn extract_dns_answers(msg: &[u8]) -> Vec<(IpAddr, String)> {
-    let mut out = Vec::new();
-    if msg.len() < 12 {
-        return out;
-    }
-    let flags = u16::from_be_bytes([msg[2], msg[3]]);
-    let is_response = (flags & 0x8000) != 0;
-    let rcode = flags & 0x000F;
-    if !is_response || rcode != 0 {
-        return out;
-    }
-    let qdcount = u16::from_be_bytes([msg[4], msg[5]]) as usize;
-    let ancount = u16::from_be_bytes([msg[6], msg[7]]) as usize;
-    if qdcount == 0 || ancount == 0 || qdcount > 8 || ancount > 64 {
-        return out;
-    }
-
-    let mut pos = 12usize;
-    let mut primary_query: Option<String> = None;
-
-    for _ in 0..qdcount {
-        let Some((name, next)) = decode_dns_name(msg, pos) else {
-            return out;
-        };
-        if primary_query.is_none() {
-            primary_query = sanitize_domain(&name);
-        }
-        pos = next + 4; // QTYPE(2) + QCLASS(2)
-        if pos > msg.len() {
-            return out;
-        }
-    }
-
-    let Some(qdomain) = primary_query else {
-        return out;
-    };
-
-    for _ in 0..ancount {
-        let Some((_, next)) = decode_dns_name(msg, pos) else {
-            break;
-        };
-        pos = next;
-        if pos + 10 > msg.len() {
-            break;
-        }
-        let rtype = u16::from_be_bytes([msg[pos], msg[pos + 1]]);
-        let rdlen = u16::from_be_bytes([msg[pos + 8], msg[pos + 9]]) as usize;
-        pos += 10;
-        if pos + rdlen > msg.len() {
-            break;
-        }
-        match (rtype, rdlen) {
-            (1, 4) => {
-                let ip = Ipv4Addr::new(msg[pos], msg[pos + 1], msg[pos + 2], msg[pos + 3]);
-                out.push((IpAddr::V4(ip), qdomain.clone()));
-            }
-            (28, 16) => {
-                if let Ok(octets) = <[u8; 16]>::try_from(&msg[pos..pos + 16]) {
-                    out.push((IpAddr::V6(Ipv6Addr::from(octets)), qdomain.clone()));
-                }
-            }
-            _ => {}
-        }
-        pos += rdlen;
-    }
-    out
-}
-
-fn decode_dns_name(msg: &[u8], start: usize) -> Option<(String, usize)> {
-    let mut labels = Vec::new();
-    let mut pos = start;
-    let mut jumped = false;
-    let mut end_pos = start;
-    let mut hops = 0usize;
-
-    loop {
-        if pos >= msg.len() || hops > 32 {
-            return None;
-        }
-        let len = msg[pos];
-        if len == 0 {
-            if !jumped {
-                end_pos = pos + 1;
-            }
-            break;
-        }
-        if (len & 0xC0) == 0xC0 {
-            if pos + 1 >= msg.len() {
-                return None;
-            }
-            let ptr = (((len & 0x3F) as usize) << 8) | (msg[pos + 1] as usize);
-            if !jumped {
-                end_pos = pos + 2;
-                jumped = true;
-            }
-            pos = ptr;
-            hops += 1;
-            continue;
-        }
-        if (len & 0xC0) != 0 {
-            return None;
-        }
-        let l = len as usize;
-        pos += 1;
-        if pos + l > msg.len() {
-            return None;
-        }
-        let seg = std::str::from_utf8(&msg[pos..pos + l]).ok()?;
-        labels.push(seg);
-        pos += l;
-        hops += 1;
-    }
-
-    Some((labels.join("."), end_pos))
-}
-
 fn strip_host_port(s: &str) -> &str {
     if s.starts_with('[') {
         s.split(']').next().unwrap_or(s).trim_start_matches('[')
@@ -349,70 +253,148 @@ fn strip_host_port(s: &str) -> &str {
 
 /// 清洗并校验域名，过滤非法字符与裸 IP 地址。
 pub fn sanitize_domain(raw: &str) -> Option<String> {
-    let s = raw.trim().trim_end_matches('.').to_ascii_lowercase();
-    if s.is_empty() || s.len() > 253 || !s.contains('.') {
+    let trimmed = raw.trim();
+    let name = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    if name.len() > 253 || !name.contains('.') || name.parse::<IpAddr>().is_ok() {
         return None;
     }
-    if s.parse::<IpAddr>().is_ok() {
-        return None;
-    }
-    if s.bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_')
-    {
-        Some(s)
-    } else {
-        None
-    }
+    name.split('.')
+        .all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+        .then(|| name.to_ascii_lowercase())
 }
 
 const MAX_DOMAIN_ENTRIES: usize = 8192;
 const DOMAIN_TTL_SECS: i64 = 1800;
 
-/// IP -> 域名双向缓存（支持按 PID 优先命中，区分同 CDN IP 下不同程序的访问域名）。
+/// 使用过期时间索引优先淘汰即将失效的记录，刷新同一键时同步替换索引，避免满载后每次插入都全表扫描。
+struct DomainIndex<K> {
+    entries: HashMap<K, (Arc<str>, i64)>,
+    by_time: BTreeSet<(i64, K)>,
+}
+
+impl<K> Default for DomainIndex<K> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            by_time: BTreeSet::new(),
+        }
+    }
+}
+
+impl<K: Copy + Ord + Hash> DomainIndex<K> {
+    fn insert(&mut self, key: K, name: Arc<str>, expires: i64) {
+        if let Some((_, previous)) = self.entries.get(&key) {
+            self.by_time.remove(&(*previous, key));
+        } else if self.entries.len() >= MAX_DOMAIN_ENTRIES
+            && let Some((_, oldest)) = self.by_time.pop_first()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(key, (name, expires));
+        self.by_time.insert((expires, key));
+    }
+
+    fn get(&self, key: K, now: i64) -> Option<&str> {
+        let (name, expires) = self.entries.get(&key)?;
+        (now < *expires).then_some(name)
+    }
+
+    fn prune(&mut self, now: i64) {
+        while let Some(&(expires, key)) = self.by_time.first() {
+            if now < expires {
+                break;
+            }
+            self.by_time.pop_first();
+            self.entries.remove(&key);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct DomainCache {
-    by_ip: HashMap<IpAddr, (String, i64)>,
-    by_pid_ip: HashMap<(u32, IpAddr), (String, i64)>,
+    by_ip: DomainIndex<IpAddr>,
+    by_pid_ip: DomainIndex<(u32, IpAddr)>,
 }
 
 impl DomainCache {
+    pub fn insert_answers(&mut self, answers: Vec<dns::DnsAnswer>, now: i64) {
+        for answer in answers {
+            let ttl = i64::from(answer.ttl).min(DOMAIN_TTL_SECS);
+            self.by_ip
+                .insert(answer.ip, answer.name, now.saturating_add(ttl));
+        }
+    }
+
     pub fn insert(&mut self, pid: Option<u32>, ip: IpAddr, domain: String, now_ts: i64) {
         let Some(clean) = sanitize_domain(&domain) else {
             return;
         };
-        if self.by_ip.len() >= MAX_DOMAIN_ENTRIES {
-            self.prune(now_ts);
+        let name = Arc::<str>::from(clean);
+        let expires = now_ts.saturating_add(DOMAIN_TTL_SECS);
+        if let Some(pid) = pid.filter(|&pid| pid != 0) {
+            self.by_pid_ip.insert((pid, ip), name.clone(), expires);
         }
-        self.by_ip.insert(ip, (clean.clone(), now_ts));
-        if let Some(p) = pid.filter(|&p| p != 0) {
-            if self.by_pid_ip.len() >= MAX_DOMAIN_ENTRIES {
-                self.by_pid_ip
-                    .retain(|_, (_, ts)| now_ts - *ts <= DOMAIN_TTL_SECS);
-            }
-            self.by_pid_ip.insert((p, ip), (clean, now_ts));
-        }
+        self.by_ip.insert(ip, name, expires);
     }
 
-    pub fn lookup(&self, pid: u32, ip: IpAddr) -> Option<String> {
-        if pid != 0
-            && let Some((d, _)) = self.by_pid_ip.get(&(pid, ip))
-        {
-            return Some(d.clone());
-        }
-        self.by_ip.get(&ip).map(|(d, _)| d.clone())
+    pub fn lookup(&self, pid: u32, ip: IpAddr, now: i64) -> Option<String> {
+        self.by_pid_ip
+            .get((pid, ip), now)
+            .or_else(|| self.by_ip.get(ip, now))
+            .map(str::to_owned)
     }
 
     pub fn prune(&mut self, now_ts: i64) {
-        self.by_ip
-            .retain(|_, (_, ts)| now_ts - *ts <= DOMAIN_TTL_SECS);
-        self.by_pid_ip
-            .retain(|_, (_, ts)| now_ts - *ts <= DOMAIN_TTL_SECS);
+        self.by_ip.prune(now_ts);
+        self.by_pid_ip.prune(now_ts);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn domain_cache_handles_many_distinct_answers() {
+        let mut cache = DomainCache::default();
+        let start = std::time::Instant::now();
+        for index in 0..(MAX_DOMAIN_ENTRIES + 1024) {
+            let ip = IpAddr::V4(Ipv4Addr::from(index as u32));
+            cache.insert(Some(1), ip, "example.net".into(), 1);
+            assert_eq!(cache.lookup(1, ip, 1).as_deref(), Some("example.net"));
+        }
+        eprintln!("domain_time={:?}", start.elapsed());
+        assert_eq!(cache.by_ip.entries.len(), MAX_DOMAIN_ENTRIES);
+        assert_eq!(cache.by_pid_ip.entries.len(), MAX_DOMAIN_ENTRIES);
+        assert_eq!(cache.by_ip.by_time.len(), MAX_DOMAIN_ENTRIES);
+        assert_eq!(cache.by_pid_ip.by_time.len(), MAX_DOMAIN_ENTRIES);
+    }
+
+    #[test]
+    fn pid_names_expire_before_pruning_and_fall_back_to_current_ip_name() {
+        let mut cache = DomainCache::default();
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        cache.insert(Some(42), ip, "old.example".into(), 1);
+        cache.insert(Some(42), ip, "new.example".into(), 2);
+        cache.insert(Some(43), ip, "other.example".into(), 10);
+        assert_eq!(cache.lookup(42, ip, 11).as_deref(), Some("new.example"));
+        assert_eq!(
+            cache.lookup(42, ip, DOMAIN_TTL_SECS + 3).as_deref(),
+            Some("other.example")
+        );
+        assert!(cache.lookup(42, ip, DOMAIN_TTL_SECS + 11).is_none());
+        cache.prune(DOMAIN_TTL_SECS + 11);
+        assert!(cache.by_ip.entries.is_empty());
+        assert!(cache.by_pid_ip.by_time.is_empty());
+    }
 
     fn build_tls_client_hello(sni: &str) -> Vec<u8> {
         let name = sni.as_bytes();
@@ -488,26 +470,49 @@ mod tests {
     }
 
     #[test]
-    fn decodes_dns_a_response_with_compression_pointer() {
-        #[rustfmt::skip]
-        let dns = vec![
-            0x12, 0x34, 0x81, 0x80, // id + response flags
-            0x00, 0x01, 0x00, 0x01, // 1 question, 1 answer
-            0x00, 0x00, 0x00, 0x00,
-            // Question: github.com A IN
-            6, b'g', b'i', b't', b'h', b'u', b'b', 3, b'c', b'o', b'm', 0,
-            0x00, 0x01, 0x00, 0x01,
-            // Answer: pointer to offset 12, A, IN, TTL, len 4, 140.82.114.4
-            0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C,
-            0x00, 0x04, 140, 82, 114, 4,
-        ];
-        let ans = extract_dns_answers(&dns);
+    fn malformed_and_truncated_payloads_do_not_invent_hosts() {
+        let hello = build_tls_client_hello("files.example");
+        for end in 0..hello.len() {
+            assert!(extract_tls_sni(&hello[..end]).is_none());
+        }
+        let mut invalid = hello;
+        invalid[6..9].fill(0);
+        assert!(inspect_tcp_payload(&invalid).is_none());
+        for invalid in [
+            "a..com",
+            ".foo.com",
+            "foo.com..",
+            "a.-invalid.com",
+            "127.0.0.1",
+            "a.b:bad",
+        ] {
+            assert!(sanitize_domain(invalid).is_none(), "{invalid}");
+        }
+        assert!(sanitize_domain(&format!("{}.example", "x".repeat(64))).is_none());
+        assert!(extract_http_inspect(b"GET / HTTP/1.1\r\nHost: file.example").is_none());
+        let request = b"POST / HTTP/1.1\r\nHost: FILE.Example:80\r\n\r\n\xff\x80";
         assert_eq!(
-            ans,
-            vec![(
-                IpAddr::V4(Ipv4Addr::new(140, 82, 114, 4)),
-                "github.com".into()
-            )]
+            extract_http_inspect(request).unwrap().domain.as_deref(),
+            Some("file.example")
         );
+        assert!(extract_http_inspect(b"GET / HTTP/1.1\r\n\r\nHost: not.example\r\n").is_none());
+    }
+
+    #[test]
+    fn packet_answers_follow_their_advertised_ttl() {
+        let mut cache = DomainCache::default();
+        let ip = "192.0.2.10".parse().unwrap();
+        cache.insert_answers(
+            vec![dns::DnsAnswer {
+                ip,
+                name: "cache.example".into(),
+                ttl: 3,
+            }],
+            1,
+        );
+        assert_eq!(cache.lookup(0, ip, 3).as_deref(), Some("cache.example"));
+        assert!(cache.lookup(0, ip, 4).is_none());
+        cache.prune(4);
+        assert!(cache.by_ip.entries.is_empty());
     }
 }

@@ -3,13 +3,9 @@
 //! 2. 通过 `SHGetFileInfoW` + `GetDIBits` 提取真实程序图标（32×32 RGBA）供 UI 渲染缓存。
 //! 3. 兼容系统进程与无图标 exe，程序化生成干净的现代默认图标。
 
-use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
-
-use eframe::egui;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::Graphics::Gdi::{
@@ -56,85 +52,17 @@ pub struct AppIconRgba {
     pub rgba: Vec<u8>,
 }
 
-const MAX_FRIENDLY_NAME_CACHE: usize = 1024;
-const MAX_SIGNATURE_CACHE: usize = 512;
-
-static FRIENDLY_NAME_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-static SIGNATURE_CACHE: OnceLock<Mutex<HashMap<String, SignatureStatus>>> = OnceLock::new();
-static SIGNATURE_PENDING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-
-/// 非阻塞查询可执行文件的 Authenticode 数字签名：
-/// - 缓存命中直接返回 `Some(status)`；
-/// - 未命中时派发到后台线程执行离线校验并在完成后触发 `ctx.request_repaint()`，绝不卡顿 UI 主线程。
-pub fn poll_file_signature(ctx: &egui::Context, exe_path: &str) -> Option<SignatureStatus> {
+/// 后台离线检查，不访问网络。未解析到文件时不推断签名状态。
+pub fn inspect_file_signature(exe_path: &str) -> SignatureStatus {
     if exe_path == SYSTEM_EXE {
-        return Some(SignatureStatus::Signed("Microsoft Windows".to_string()));
+        return SignatureStatus::Signed("Microsoft Windows".to_owned());
     }
-    if exe_path == UNKNOWN_EXE || exe_path.starts_with("pid:") {
-        return Some(SignatureStatus::Unknown);
-    }
-
-    let key = exe_path.to_lowercase();
-    let cache = SIGNATURE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(hit) = cache.lock().unwrap().get(&key) {
-        return Some(hit.clone());
-    }
-
-    let pending = SIGNATURE_PENDING.get_or_init(|| Mutex::new(HashSet::new()));
-    let should_spawn = pending.lock().unwrap().insert(key.clone());
-    if should_spawn {
-        let exe_owned = exe_path.to_string();
-        let wake = ctx.clone();
-        std::thread::spawn(move || {
-            let status = if Path::new(&exe_owned).exists() {
-                inspect_file_signature(&exe_owned)
-            } else {
-                SignatureStatus::Unknown
-            };
-            {
-                let mut guard = cache.lock().unwrap();
-                if guard.len() >= MAX_SIGNATURE_CACHE {
-                    guard.clear();
-                }
-                guard.insert(key.clone(), status);
-            }
-            pending.lock().unwrap().remove(&key);
-            wake.request_repaint();
-        });
-    }
-    None
-}
-
-/// 按需离线验证可执行文件的 Authenticode 数字签名（带缓存，支持嵌入式签名与 Windows 系统目录 `.cat` 签名）。
-///
-/// 严格使用 `WTD_REVOKE_NONE | WTD_CACHE_ONLY_URL_RETRIEVAL` 绝不联网阻塞。
-#[cfg(test)]
-pub fn cached_file_signature(exe_path: &str) -> SignatureStatus {
-    if exe_path == SYSTEM_EXE {
-        return SignatureStatus::Signed("Microsoft Windows".to_string());
-    }
-    if exe_path == UNKNOWN_EXE || exe_path.starts_with("pid:") || !Path::new(exe_path).exists() {
+    if exe_path == UNKNOWN_EXE || exe_path.starts_with("pid:") || !Path::new(exe_path).is_file() {
         return SignatureStatus::Unknown;
     }
-    let key = exe_path.to_lowercase();
-    let cache = SIGNATURE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(hit) = cache.lock().unwrap().get(&key) {
-        return hit.clone();
-    }
-
-    let status = inspect_file_signature(exe_path);
-    let mut guard = cache.lock().unwrap();
-    if guard.len() >= MAX_SIGNATURE_CACHE {
-        guard.clear();
-    }
-    guard.insert(key, status.clone());
-    status
-}
-
-fn inspect_file_signature(exe_path: &str) -> SignatureStatus {
     if verify_pe_trust_offline(exe_path) {
-        let signer = extract_embedded_signer_name(exe_path)
-            .unwrap_or_else(|| "Verified".to_string());
+        let signer =
+            extract_embedded_signer_name(exe_path).unwrap_or_else(|| "Verified".to_string());
         return SignatureStatus::Signed(signer);
     }
     // Windows 内置二进制（如 svchost.exe、explorer.exe）通常通过系统目录 .cat 文件签名
@@ -366,8 +294,12 @@ pub fn query_process_cmdline(pid: u32) -> Option<String> {
     }
 
     unsafe {
-        let handle =
-            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, false, pid).ok()?;
+        let handle = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
+            false,
+            pid,
+        )
+        .ok()?;
         let res = (|| -> Option<String> {
             let mut pbi = ProcessBasicInfo::default();
             let mut ret_len = 0u32;
@@ -435,7 +367,7 @@ pub fn query_process_cmdline(_pid: u32) -> Option<String> {
     None
 }
 
-/// 获取程序的友好显示名称（带全局缓存）。
+/// 获取程序的友好显示名称，结果由程序计数器缓存。
 ///
 /// 例如 `C:\Program Files\Google\Chrome\Application\chrome.exe` -> `"Google Chrome"`；
 /// 若 PE 无描述字段则优雅回退到文件名。
@@ -443,25 +375,13 @@ pub fn friendly_app_title(exe_path: &str) -> String {
     if exe_path == SYSTEM_EXE || exe_path == UNKNOWN_EXE || exe_path.starts_with("pid:") {
         return display_name(exe_path);
     }
-    let key = exe_path.to_lowercase();
-    let cache = FRIENDLY_NAME_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(hit) = cache.lock().unwrap().get(&key) {
-        return hit.clone();
-    }
-
-    let resolved = query_pe_friendly_name(exe_path).unwrap_or_else(|| {
+    query_pe_friendly_name(exe_path).unwrap_or_else(|| {
         let base = display_name(exe_path);
         base.strip_suffix(".exe")
             .or_else(|| base.strip_suffix(".EXE"))
             .unwrap_or(&base)
             .to_string()
-    });
-    let mut guard = cache.lock().unwrap();
-    if guard.len() >= MAX_FRIENDLY_NAME_CACHE {
-        guard.clear();
-    }
-    guard.insert(key, resolved.clone());
-    resolved
+    })
 }
 
 /// 从磁盘上的 `.exe` 读取 PE 版本信息里的 `FileDescription` 或 `ProductName`。
@@ -515,9 +435,7 @@ fn query_pe_friendly_name(exe_path: &str) -> Option<String> {
 
         for field in ["FileDescription", "ProductName"] {
             for &(lang, cp) in &lang_pages {
-                let sub = HSTRING::from(format!(
-                    "\\StringFileInfo\\{lang:04x}{cp:04x}\\{field}"
-                ));
+                let sub = HSTRING::from(format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\{field}"));
                 let mut val_ptr: *mut c_void = std::ptr::null_mut();
                 let mut val_len: u32 = 0;
                 if VerQueryValueW(
@@ -608,7 +526,8 @@ pub fn extract_app_icon(exe_path: &str) -> AppIconRgba {
     if exe_path == UNKNOWN_EXE {
         return make_fallback_icon(FallbackIconKind::Unknown);
     }
-    extract_real_app_icon(exe_path).unwrap_or_else(|| make_fallback_icon(FallbackIconKind::GenericApp))
+    extract_real_app_icon(exe_path)
+        .unwrap_or_else(|| make_fallback_icon(FallbackIconKind::GenericApp))
 }
 
 fn extract_shell_icon_rgba(exe_path: &str) -> Option<AppIconRgba> {
@@ -756,7 +675,8 @@ fn fallback_icon(bg: [u8; 3], fg: [u8; 3], kind: FallbackKind) -> AppIconRgba {
             let fy = y as f32 + 0.5;
             let dx = (fx - s * 0.5).abs() - (s * 0.5 - 7.0);
             let dy = (fy - s * 0.5).abs() - (s * 0.5 - 7.0);
-            let dist = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt() + dx.max(dy).min(0.0) - 5.0;
+            let dist =
+                (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt() + dx.max(dy).min(0.0) - 5.0;
             let alpha = (0.5 - dist).clamp(0.0, 1.0);
             if alpha <= 0.0 {
                 continue;
@@ -800,14 +720,18 @@ mod tests {
 
     #[test]
     fn extracts_icon_for_windows_notepad_or_explorer() {
-        let exe = "C:\\Windows\\explorer.exe";
-        if Path::new(exe).exists() {
+        let Some(root) = std::env::var_os("SystemRoot") else {
+            return;
+        };
+        let path = Path::new(&root).join("explorer.exe");
+        let exe = path.to_str().unwrap();
+        if path.exists() {
             let icon = extract_app_icon(exe);
             assert!(icon.width >= 16 && icon.height >= 16);
             assert_eq!(icon.rgba.len(), icon.width * icon.height * 4);
             let title = friendly_app_title(exe);
             assert!(!title.is_empty());
-            let sig = cached_file_signature(exe);
+            let sig = inspect_file_signature(exe);
             assert!(
                 matches!(sig, SignatureStatus::Signed(_)),
                 "expected explorer.exe to be verified as signed, got {sig:?}"

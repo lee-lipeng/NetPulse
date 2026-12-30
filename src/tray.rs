@@ -152,13 +152,8 @@ pub fn build_menu(state: &TrayMenuState) -> Menu {
 
     if !state.rules.is_empty() {
         for (key, label, active) in &state.rules {
-            let item = CheckMenuItem::with_id(
-                format!("{RULE_PREFIX}{key}"),
-                label,
-                true,
-                *active,
-                None,
-            );
+            let item =
+                CheckMenuItem::with_id(format!("{RULE_PREFIX}{key}"), label, true, *active, None);
             let _ = menu.append(&item);
         }
         let _ = menu.append(&PredefinedMenuItem::separator());

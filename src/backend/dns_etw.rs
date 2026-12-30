@@ -5,19 +5,19 @@
 //!   仍会触发 Event 3008（查询完成）与 Event 3020（响应返回），从而拿到精准的 `PID + IP -> 域名` 映射。
 //! - 仅在具备管理员权限时启动；若权限不足或受系统会话限制则静默降级，不影响数据包层 SNI/DNS 嗅探。
 
-use std::ffi::c_void;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use chrono::Local;
+use chrono::Utc;
 use windows::Win32::Foundation::{ERROR_SUCCESS, WIN32_ERROR};
 use windows::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
     EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES,
     EVENT_TRACE_REAL_TIME_MODE, EnableTraceEx2, OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD,
     PROCESS_TRACE_MODE_REAL_TIME, PROCESSTRACE_HANDLE, PROPERTY_DATA_DESCRIPTOR, ProcessTrace,
-    StartTraceW, TdhGetProperty, WNODE_FLAG_TRACED_GUID,
+    StartTraceW, TRACE_LEVEL_INFORMATION, TdhGetProperty, TdhGetPropertySize,
+    WNODE_FLAG_TRACED_GUID,
 };
 use windows::core::{GUID, HSTRING, PCWSTR, PWSTR};
 
@@ -26,7 +26,6 @@ use super::inspect::DomainCache;
 /// `Microsoft-Windows-DNS-Client` Provider GUID: `{1C95126E-7EEA-49A9-A3FE-A378B03DDB4D}`。
 const DNS_CLIENT_PROVIDER_GUID: GUID = GUID::from_u128(0x1c95126e_7eea_49a9_a3fe_a378b03ddb4d);
 const SESSION_NAME: &str = "NetPulseDnsTrace";
-const TRACE_LEVEL_INFO: u8 = 4;
 const EVENT_DNS_QUERY_COMPLETED: u16 = 3008;
 const EVENT_DNS_QUERY_RESPONSE: u16 = 3020;
 
@@ -35,43 +34,97 @@ struct EtwCallbackCtx {
     running: Arc<AtomicBool>,
 }
 
-/// 停止名为 `NetPulseDnsTrace` 的实时 ETW 会话（同时用于启动前清理残留与退出时唤醒 `ProcessTrace`）。
-pub fn stop_dns_etw_session() {
-    let mut buf = alloc_trace_properties();
-    let props = buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
-    let name_w = HSTRING::from(SESSION_NAME);
-    unsafe {
-        let _ = ControlTraceW(
-            CONTROLTRACE_HANDLE { Value: 0 },
-            PCWSTR(name_w.as_ptr()),
-            props,
-            EVENT_TRACE_CONTROL_STOP,
-        );
+/// 仅停止当前实例成功创建的会话，启动失败时不影响其他控制器。
+#[derive(Default)]
+pub(super) struct DnsSession {
+    handle: Mutex<Option<CONTROLTRACE_HANDLE>>,
+}
+
+impl DnsSession {
+    pub(super) fn stop(&self) {
+        let Some(handle) = self.handle.lock().unwrap().take() else {
+            return;
+        };
+        let mut buffer = TraceBuffer::new();
+        let result = unsafe {
+            ControlTraceW(
+                handle,
+                PCWSTR::null(),
+                buffer.properties(),
+                EVENT_TRACE_CONTROL_STOP,
+            )
+        };
+        if result != ERROR_SUCCESS {
+            tracing::debug!("停止 DNS ETW 会话失败，错误码 {}", result.0);
+        }
     }
 }
 
-/// 在专用后台线程中运行实时 DNS ETW 监听，直到 `running` 置 false 或会话停止。
-pub fn run_dns_etw(domains: Arc<Mutex<DomainCache>>, running: Arc<AtomicBool>) {
-    // 清理上次异常退出可能残留的同名会话
-    stop_dns_etw_session();
+#[repr(C)]
+struct TraceBuffer {
+    header: EVENT_TRACE_PROPERTIES,
+    // ETW 在调用者分配的结构体尾部写入会话名称。名称由固定 ASCII 标识组成。
+    name: [u16; SESSION_NAME.len() + 1],
+}
 
-    let mut props_buf = alloc_trace_properties();
-    let props = props_buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES;
+impl TraceBuffer {
+    fn new() -> Self {
+        let mut header = EVENT_TRACE_PROPERTIES::default();
+        header.Wnode.BufferSize = std::mem::size_of::<Self>() as u32;
+        header.LoggerNameOffset = std::mem::offset_of!(Self, name) as u32;
+        Self {
+            header,
+            name: [0; SESSION_NAME.len() + 1],
+        }
+    }
+
+    fn properties(&mut self) -> *mut EVENT_TRACE_PROPERTIES {
+        std::ptr::from_mut(self).cast()
+    }
+}
+
+pub(super) fn run_dns_etw(
+    domains: Arc<Mutex<DomainCache>>,
+    running: Arc<AtomicBool>,
+    session: Arc<DnsSession>,
+) {
+    let mut buffer = TraceBuffer::new();
+    buffer.header.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+    buffer.header.Wnode.ClientContext = 1; // QPC
+    buffer.header.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+    buffer.header.BufferSize = 64;
+    buffer.header.MinimumBuffers = 2;
+    buffer.header.MaximumBuffers = 8;
+    buffer.header.FlushTimer = 1;
     let name_w = HSTRING::from(SESSION_NAME);
 
     let mut session_handle = CONTROLTRACE_HANDLE { Value: 0 };
-    let start_res = unsafe { StartTraceW(&mut session_handle, PCWSTR(name_w.as_ptr()), props) };
+    let start_res = unsafe {
+        StartTraceW(
+            &mut session_handle,
+            PCWSTR(name_w.as_ptr()),
+            buffer.properties(),
+        )
+    };
     if start_res != ERROR_SUCCESS {
-        tracing::debug!("DNS ETW StartTraceW unavailable (code {}), falling back to packet SNI/DNS", start_res.0);
+        tracing::debug!(
+            "DNS ETW StartTraceW unavailable (code {}), falling back to packet SNI/DNS",
+            start_res.0
+        );
         return;
     }
 
+    *session.handle.lock().unwrap() = Some(session_handle);
+    if !running.load(Ordering::Acquire) {
+        session.stop();
+        return;
+    }
     let enable_res = unsafe {
         EnableTraceEx2(
             session_handle,
             &DNS_CLIENT_PROVIDER_GUID,
             EVENT_CONTROL_CODE_ENABLE_PROVIDER.0,
-            TRACE_LEVEL_INFO,
+            TRACE_LEVEL_INFORMATION as u8,
             u64::MAX,
             0,
             0,
@@ -80,21 +133,18 @@ pub fn run_dns_etw(domains: Arc<Mutex<DomainCache>>, running: Arc<AtomicBool>) {
     };
     if enable_res != ERROR_SUCCESS {
         tracing::debug!("DNS ETW EnableTraceEx2 failed (code {})", enable_res.0);
-        stop_dns_etw_session();
+        session.stop();
         return;
     }
 
-    let ctx_box = Box::new(EtwCallbackCtx {
-        domains,
-        running: running.clone(),
-    });
-    let ctx_ptr = Box::into_raw(ctx_box);
+    // ProcessTrace 在本线程同步调用回调，直到 CloseTrace 完成之前上下文始终有效。
+    let mut callback = EtwCallbackCtx { domains, running };
 
     let mut logger_name_u16: Vec<u16> = SESSION_NAME.encode_utf16().chain(Some(0)).collect();
     let mut logfile = EVENT_TRACE_LOGFILEW {
         LoggerName: PWSTR(logger_name_u16.as_mut_ptr()),
         BufferCallback: Some(on_buffer_callback),
-        Context: ctx_ptr as *mut c_void,
+        Context: std::ptr::from_mut(&mut callback).cast(),
         ..Default::default()
     };
     logfile.Anonymous1.ProcessTraceMode =
@@ -104,10 +154,7 @@ pub fn run_dns_etw(domains: Arc<Mutex<DomainCache>>, running: Arc<AtomicBool>) {
     let trace_handle: PROCESSTRACE_HANDLE = unsafe { OpenTraceW(&mut logfile) };
     if trace_handle.Value == u64::MAX {
         tracing::debug!("DNS ETW OpenTraceW failed");
-        unsafe {
-            let _ = Box::from_raw(ctx_ptr);
-        }
-        stop_dns_etw_session();
+        session.stop();
         return;
     }
 
@@ -117,35 +164,12 @@ pub fn run_dns_etw(domains: Arc<Mutex<DomainCache>>, running: Arc<AtomicBool>) {
 
     unsafe {
         let _ = CloseTrace(trace_handle);
-        let _ = Box::from_raw(ctx_ptr);
     }
-    stop_dns_etw_session();
+    session.stop();
     tracing::info!("DNS Client ETW subscriber exiting");
 }
 
-fn alloc_trace_properties() -> Vec<u8> {
-    let header_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
-    let name_bytes = (SESSION_NAME.len() + 2) * 2;
-    let total = header_size + name_bytes + 64;
-    let mut buf = vec![0u8; total];
-    unsafe {
-        let props = &mut *(buf.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES);
-        props.Wnode.BufferSize = total as u32;
-        props.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
-        props.Wnode.ClientContext = 1; // QPC
-        props.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
-        props.BufferSize = 64;
-        props.MinimumBuffers = 2;
-        props.MaximumBuffers = 8;
-        props.FlushTimer = 1;
-        props.LoggerNameOffset = header_size as u32;
-    }
-    buf
-}
-
-unsafe extern "system" fn on_buffer_callback(
-    logfile: *mut EVENT_TRACE_LOGFILEW,
-) -> u32 {
+unsafe extern "system" fn on_buffer_callback(logfile: *mut EVENT_TRACE_LOGFILEW) -> u32 {
     if logfile.is_null() {
         return 0;
     }
@@ -187,7 +211,7 @@ unsafe extern "system" fn on_dns_event(record: *mut EVENT_RECORD) {
     }
 
     let pid = rec.EventHeader.ProcessId;
-    let now_ts = Local::now().timestamp();
+    let now_ts = Utc::now().timestamp();
     if let Ok(mut cache) = ctx.domains.lock() {
         for ip in ips {
             cache.insert(Some(pid), ip, query_name.clone(), now_ts);
@@ -202,7 +226,16 @@ fn read_tdh_wstring(rec: &EVENT_RECORD, prop_name: &str) -> Option<String> {
         ArrayIndex: u32::MAX,
         Reserved: 0,
     }];
-    let mut buf = vec![0u8; 1024];
+    let mut size = 0;
+    let status = unsafe { TdhGetPropertySize(rec, None, &desc, &mut size) };
+    if WIN32_ERROR(status) != ERROR_SUCCESS
+        || size == 0
+        || size > u32::from(u16::MAX)
+        || !size.is_multiple_of(2)
+    {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
     let ret = unsafe { TdhGetProperty(rec, None, &desc, &mut buf) };
     if WIN32_ERROR(ret) != ERROR_SUCCESS {
         return None;
@@ -257,6 +290,25 @@ pub fn parse_etw_query_results(raw: &str) -> Vec<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trace_buffer_provides_aligned_space_for_the_logger_name() {
+        let mut buffer = TraceBuffer::new();
+        assert!(buffer.properties().is_aligned());
+        assert_eq!(
+            buffer.header.Wnode.BufferSize as usize,
+            std::mem::size_of::<TraceBuffer>()
+        );
+        assert_eq!(
+            buffer.header.LoggerNameOffset as usize,
+            std::mem::size_of::<EVENT_TRACE_PROPERTIES>()
+        );
+        assert!(buffer.name.len() > SESSION_NAME.encode_utf16().count());
+        // 未成功启动会话时退出不应按名称尝试关闭。
+        let session = DnsSession::default();
+        session.stop();
+        session.stop();
+    }
 
     #[test]
     fn parses_windows_dns_etw_query_results() {

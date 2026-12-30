@@ -23,9 +23,21 @@ use crossbeam_channel::unbounded;
 use crate::storage::db::TrafficDb;
 use crate::types::Command;
 
-fn main() -> eframe::Result {
-    let wait_prev = std::env::args().any(|a| a == "--elevated-relaunch");
-    let start_hidden = std::env::args().any(|a| a == autostart::START_MINIMIZED_FLAG);
+fn main() {
+    if let Err(err) = run() {
+        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+        use windows::core::{HSTRING, w};
+
+        tracing::error!("{err:#}");
+        let message = HSTRING::from(format!("{err:#}"));
+        // Release 没有控制台，启动或退出失败时必须给出可见诊断。
+        unsafe { MessageBoxW(None, &message, w!("NetPulse"), MB_OK | MB_ICONERROR) };
+    }
+}
+
+fn run() -> anyhow::Result<()> {
+    let wait_prev = std::env::args_os().any(|a| a == elevation::RELAUNCH_FLAG);
+    let start_hidden = std::env::args_os().any(|a| a == autostart::START_MINIMIZED_FLAG);
     let _instance_lock = match single_instance::acquire(wait_prev) {
         Some(lock) => lock,
         None => return Ok(()),
@@ -33,21 +45,17 @@ fn main() -> eframe::Result {
 
     setup_logging();
 
-    let db_path = storage::default_db_path();
-    let settings = TrafficDb::open(&db_path)
-        .map(|db| db.load_settings())
-        .unwrap_or_default();
+    let db = TrafficDb::open(&storage::default_db_path())?;
+    let settings = db.load_settings();
 
     // 按系统语言或用户已保存偏好初始化多语言环境
     i18n::apply_language_setting(&settings.language);
 
     let (cmd_tx, cmd_rx) = unbounded::<Command>();
-    let backend =
-        backend::start(db_path.clone(), cmd_rx, !start_hidden).expect("failed to initialize backend");
+    let backend = backend::start(db, cmd_rx, !start_hidden)?;
 
     let initial_mode = backend.mode.clone();
-    let snapshot_rx = backend.snapshot_rx.clone();
-    let history_rx = backend.history_rx.clone();
+    let events = backend.events.clone();
     let ui_ctx_slot = backend.ui_ctx_slot.clone();
 
     let app_icon = eframe::egui::IconData {
@@ -76,8 +84,7 @@ fn main() -> eframe::Result {
                 cc,
                 settings,
                 initial_mode,
-                snapshot_rx,
-                history_rx,
+                events,
                 cmd_tx,
                 ui_ctx_slot,
                 start_hidden,
@@ -86,8 +93,8 @@ fn main() -> eframe::Result {
     );
 
     // 等待聚合线程完成 SQLite 刷盘再退出进程
-    backend.join();
-    result
+    backend.join()?;
+    result.map_err(|err| anyhow::anyhow!("{err}"))
 }
 
 /// 规避旧版 Intel 显卡驱动在 Vulkan 初始化阶段的崩溃，优先使用 DX12 与 GL；

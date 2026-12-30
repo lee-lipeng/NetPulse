@@ -1,17 +1,27 @@
 ; NetPulse Windows x64 安装包构建脚本（Inno Setup 6）
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #error Pass MyAppVersion from Cargo metadata via packaging/package.ps1
+#endif
+
+#ifndef MyRepository
+  #error Pass MyRepository from Cargo metadata via packaging/package.ps1
+#endif
+
+#ifndef MyRuntimeDir
+  #error Pass MyRuntimeDir from Cargo metadata via packaging/package.ps1
 #endif
 
 [Setup]
 AppId={{8E2C6C2B-4F8B-4B9E-9F2A-7B4E3C92D1A5}
 AppName=NetPulse
 AppVersion={#MyAppVersion}
+VersionInfoVersion={#MyAppVersion}
+VersionInfoProductVersion={#MyAppVersion}
 AppVerName=NetPulse {#MyAppVersion}
 AppPublisher=lee-lipeng
-AppPublisherURL=https://github.com/lee-lipeng/NetPulse
-AppSupportURL=https://github.com/lee-lipeng/NetPulse/issues
-AppUpdatesURL=https://github.com/lee-lipeng/NetPulse/releases
+AppPublisherURL={#MyRepository}
+AppSupportURL={#MyRepository}/issues
+AppUpdatesURL={#MyRepository}/releases
 DefaultDirName={autopf}\NetPulse
 DefaultGroupName=NetPulse
 UninstallDisplayIcon={app}\netpulse.exe
@@ -26,7 +36,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=admin
 AppMutex=Global\NetPulseSingleInstanceMutex
-CloseApplications=force
+CloseApplications=yes
 CloseApplicationsFilter=netpulse.exe
 RestartApplications=no
 ; 按用户 Windows 系统显示语言自动匹配安装向导语言，无需弹出语言选择框
@@ -46,11 +56,11 @@ Name: "chinesesimplified"; MessagesFile: "languages\ChineseSimplified.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "..\target\release\netpulse.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\vendor\windivert\WinDivert-2.2.2-A\x64\WinDivert.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\vendor\windivert\WinDivert-2.2.2-A\x64\WinDivert64.sys"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MyRuntimeDir}\netpulse.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MyRuntimeDir}\WinDivert.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MyRuntimeDir}\WinDivert64.sys"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\vendor\windivert\WinDivert-2.2.2-A\LICENSE"; DestDir: "{app}"; DestName: "WinDivert-LICENSE.txt"; Flags: ignoreversion
+Source: "{#MyRuntimeDir}\WinDivert-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\NetPulse"; Filename: "{app}\netpulse.exe"

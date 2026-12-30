@@ -35,9 +35,16 @@ pub fn draw_hero_pulse_chart(
     // 两条极细 1px 瑞士水平参考线（顶线 + 中线）+ 底基线
     for frac in [0.0f32, 0.5, 1.0] {
         let y = plot_rect.top() + frac * plot_rect.height();
-        let col = if frac == 1.0 { p.border } else { p.border_subtle };
+        let col = if frac == 1.0 {
+            p.border
+        } else {
+            p.border_subtle
+        };
         painter.line_segment(
-            [Pos2::new(plot_rect.left(), y), Pos2::new(plot_rect.right(), y)],
+            [
+                Pos2::new(plot_rect.left(), y),
+                Pos2::new(plot_rect.right(), y),
+            ],
             Stroke::new(1.0, col),
         );
     }
@@ -105,7 +112,10 @@ pub fn draw_hero_pulse_chart(
             let idx = (rel * (n - 1) as f32).round() as usize;
             let x = plot_rect.left() + (idx as f32 / (n - 1) as f32) * plot_rect.width();
             painter.line_segment(
-                [Pos2::new(x, plot_rect.top()), Pos2::new(x, plot_rect.bottom())],
+                [
+                    Pos2::new(x, plot_rect.top()),
+                    Pos2::new(x, plot_rect.bottom()),
+                ],
                 Stroke::new(1.0, p.border),
             );
             let d = sample_tail_aligned(down_series, n, idx);
@@ -150,7 +160,15 @@ pub fn draw_mini_sparkline(
     let y_max = nice_ceil(peak.max(16 * 1024));
 
     if peak > 0 {
-        draw_smooth_area_curve(&painter, plot_rect, down_series, y_max, p.down, p.down_fill, 1.5);
+        draw_smooth_area_curve(
+            &painter,
+            plot_rect,
+            down_series,
+            y_max,
+            p.down,
+            p.down_fill,
+            1.5,
+        );
         if up_series.iter().any(|&v| v > 0) {
             draw_smooth_area_curve(&painter, plot_rect, up_series, y_max, p.up, p.up_fill, 1.15);
         }
@@ -214,7 +232,10 @@ pub fn draw_history_bar_chart(
         let frac = step as f32 / 2.0;
         let y = plot_rect.bottom() - frac * plot_rect.height();
         painter.line_segment(
-            [Pos2::new(plot_rect.left(), y), Pos2::new(plot_rect.right(), y)],
+            [
+                Pos2::new(plot_rect.left(), y),
+                Pos2::new(plot_rect.right(), y),
+            ],
             Stroke::new(1.0, p.border_subtle),
         );
         let val = (y_max as f64 * frac as f64).round() as u64;
@@ -252,15 +273,18 @@ pub fn draw_history_bar_chart(
         if is_hovered {
             let col_rect = Rect::from_min_max(
                 Pos2::new(plot_rect.left() + idx as f32 * slot_w, plot_rect.top()),
-                Pos2::new(plot_rect.left() + (idx + 1) as f32 * slot_w, plot_rect.bottom()),
+                Pos2::new(
+                    plot_rect.left() + (idx + 1) as f32 * slot_w,
+                    plot_rect.bottom(),
+                ),
             );
             painter.rect_filled(col_rect, CornerRadius::same(4), p.bg_hover);
         }
 
         let total = b.total_bytes();
         if total > 0 {
-            let total_h = ((total as f64 / y_max as f64) * plot_rect.height() as f64)
-                .max(2.5) as f32;
+            let total_h =
+                ((total as f64 / y_max as f64) * plot_rect.height() as f64).max(2.5) as f32;
             let bar_top = (plot_rect.bottom() - total_h).max(plot_rect.top());
             let down_ratio = b.down_bytes as f32 / total as f32;
             let down_h = if b.down_bytes > 0 {
@@ -312,7 +336,11 @@ pub fn draw_history_bar_chart(
                 Align2::CENTER_CENTER,
                 &b.label,
                 FontId::monospace(10.5),
-                if is_hovered { p.text_primary } else { p.text_muted },
+                if is_hovered {
+                    p.text_primary
+                } else {
+                    p.text_muted
+                },
             );
         }
     }
@@ -408,7 +436,10 @@ fn draw_smooth_area_curve(
         painter.add(egui::Shape::mesh(mesh));
     }
 
-    painter.add(egui::Shape::line(pts, Stroke::new(stroke_width, line_color)));
+    painter.add(egui::Shape::line(
+        pts,
+        Stroke::new(stroke_width, line_color),
+    ));
     Some(last)
 }
 
@@ -496,18 +527,8 @@ fn value_to_y(rect: Rect, val: f32, y_max: f32) -> f32 {
     rect.bottom() - frac * rect.height()
 }
 
-fn draw_floating_tag(
-    painter: &egui::Painter,
-    bounds: Rect,
-    anchor: Pos2,
-    text: &str,
-    p: &Palette,
-) {
-    let galley = painter.layout_no_wrap(
-        text.to_string(),
-        FontId::monospace(11.0),
-        p.text_primary,
-    );
+fn draw_floating_tag(painter: &egui::Painter, bounds: Rect, anchor: Pos2, text: &str, p: &Palette) {
+    let galley = painter.layout_no_wrap(text.to_string(), FontId::monospace(11.0), p.text_primary);
     let pad = Vec2::new(8.0, 4.0);
     let box_size = galley.size() + pad * 2.0;
     let mut x = anchor.x + 12.0;

@@ -40,6 +40,17 @@ impl QuotaPeriod {
         QuotaPeriod::Weekly,
         QuotaPeriod::Monthly,
     ];
+
+    /// 历史配额按包含今天的本地自然日滚动，本次会话不回读历史。
+    pub fn start_date(self, today: chrono::NaiveDate) -> Option<chrono::NaiveDate> {
+        let days = match self {
+            Self::Session => return None,
+            Self::Daily => 1,
+            Self::Weekly => 7,
+            Self::Monthly => 30,
+        };
+        Some(today - chrono::Duration::days(days - 1))
+    }
 }
 
 /// 达到流量阈值后的执行动作。
@@ -500,7 +511,6 @@ impl HistoryBucket {
 #[derive(Debug, Clone)]
 pub struct HistoryAppRow {
     pub exe_path: String,
-    #[allow(dead_code)]
     pub app_name: String,
     pub down_bytes: u64,
     pub up_bytes: u64,
@@ -531,12 +541,17 @@ pub enum Command {
     RemoveRule(String),
     /// 切换一键断网状态。
     ToggleBlock { exe_path: String, blocked: bool },
-    /// 切换规则启停状态。
-    ToggleRuleEnabled { exe_path: String, enabled: bool },
+    /// 快速调整下载限速，保留后台最近保存的上传和配额配置。
+    QuickDownLimit {
+        exe_path: String,
+        down_limit: Option<u64>,
+    },
+    /// 依据后台最新状态切换规则启停。
+    ToggleRuleEnabled(String),
     /// 重置本次打开软件以来的实时累计计数。
     ResetSessionStats,
     /// 暂停或恢复监控采样（暂停时不限速、仅直通）。
-    SetPaused(bool),
+    TogglePause,
     /// 请求后端查询指定范围的历史分析报告。
     QueryHistory(HistoryRange),
     /// 清空历史统计数据（保留规则和设置）。
@@ -563,6 +578,7 @@ fn default_true() -> bool {
 
 /// 持久化用户界面偏好设置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     /// 语言配置："auto"（跟随系统）、"zh-CN"、"en-US"。
     pub language: String,

@@ -2,112 +2,66 @@ name: Release
 
 on:
   push:
-    tags:
-      - 'v*'
+    tags: ['v*']
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.0)'
+        description: 'Existing release tag matching the Cargo version'
         required: true
         type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+
 env:
   CARGO_TERM_COLOR: always
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   build-windows-release:
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
-      - name: Checkout repository
+      - name: Check out release tag
         uses: actions/checkout@v4
-
-      - name: Resolve version and tag
-        id: meta
-        shell: pwsh
-        run: |
-          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
-          $ver = $tag.TrimStart('v', 'V')
-          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          ref: refs/tags/${{ env.RELEASE_TAG }}
 
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/verify-windows
+        with:
+          tag: ${{ env.RELEASE_TAG }}
 
-      - name: Run Clippy (deny warnings)
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Run unit tests
-        run: cargo test
-
-      - name: Build release binary
-        run: cargo build --release
-
-      - name: Package portable ZIP
-        shell: pwsh
-        run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $stage = "dist/portable/NetPulse-$tag-win64"
-          New-Item -ItemType Directory -Force -Path $stage, "dist" | Out-Null
-          Copy-Item target/release/netpulse.exe, LICENSE, README.md $stage
-          Copy-Item vendor/windivert/WinDivert-2.2.2-A/x64/WinDivert.dll, vendor/windivert/WinDivert-2.2.2-A/x64/WinDivert64.sys $stage
-          Copy-Item vendor/windivert/WinDivert-2.2.2-A/LICENSE "$stage/WinDivert-LICENSE.txt"
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/NetPulse-$tag-win64-portable.zip" -Force
-
-      - name: Build Windows Installer (Inno Setup)
-        shell: pwsh
-        run: |
-          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) {
-            choco install innosetup -y --no-progress
-          }
-          & $iscc "/DMyAppVersion=${{ steps.meta.outputs.version }}" "packaging\netpulse.iss"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Generate SHA256SUMS
-        shell: pwsh
-        run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $files = @(
-            "dist/NetPulse-$tag-win64-setup.exe",
-            "dist/NetPulse-$tag-win64-portable.zip"
-          )
-          $lines = foreach ($f in $files) {
-            $h = (Get-FileHash -Algorithm SHA256 $f).Hash.ToLower()
-            "$h  $(Split-Path $f -Leaf)"
-          }
-          $lines | Set-Content -Path "dist/SHA256SUMS.txt" -Encoding ascii
-
-      - name: Publish GitHub Release
+      - name: Publish verified packages
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
+          $tag = $env:RELEASE_TAG
+          $remote = gh api "repos/$env:GITHUB_REPOSITORY/commits/$tag" --jq .sha
+          if ($LASTEXITCODE -ne 0 -or $remote -ne (git rev-parse HEAD)) { throw 'Tag moved during build' }
           $assets = @(
             "dist/NetPulse-$tag-win64-setup.exe",
             "dist/NetPulse-$tag-win64-portable.zip",
             "dist/SHA256SUMS.txt"
           )
-          gh release view $tag 2>$null
+          gh release view $tag --json id 2>$null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag @assets --clobber
           } else {
-            $notes = @(
-              "## NetPulse $tag"
-              ""
-              "Windows x64 正式发布包："
-              ""
-              "- ``NetPulse-$tag-win64-setup.exe``：Windows 安装程序（推荐）"
-              "- ``NetPulse-$tag-win64-portable.zip``：绿色便携版（解压后保持 ``netpulse.exe``、``WinDivert.dll``、``WinDivert64.sys`` 位于同一目录）"
-              "- ``SHA256SUMS.txt``：SHA-256 文件校验值"
-            ) -join "`n"
-            gh release create $tag @assets --title "NetPulse $tag" --notes $notes
+            gh release create $tag @assets --verify-tag --title "NetPulse $tag" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $published = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$tag" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($path in $assets) {
+            $name = Split-Path -Leaf $path
+            $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()
+            $asset = $published.assets | Where-Object { $_.name -ceq $name }
+            if ($asset.state -ne 'uploaded' -or $asset.digest -cne "sha256:$digest") {
+              throw "Published artifact did not verify: $name"
+            }
+            Write-Host "Verified $name $digest"
           }

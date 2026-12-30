@@ -26,7 +26,9 @@ pub fn install_system_fonts(ctx: &egui::Context) {
             LoadedFont::Static(bytes) => FontData::from_static(bytes),
             LoadedFont::Owned(bytes) => FontData::from_owned(bytes),
         };
-        fonts.font_data.insert(CJK_FONT_KEY.to_owned(), Arc::new(font_data));
+        fonts
+            .font_data
+            .insert(CJK_FONT_KEY.to_owned(), Arc::new(font_data));
         // 作为回退字体追加在后方，保持西文与数字由 egui 原生现代字体渲染
         for family in [FontFamily::Proportional, FontFamily::Monospace] {
             fonts
@@ -61,7 +63,9 @@ fn load_windows_cjk_font() -> Option<(LoadedFont, PathBuf)> {
 }
 
 fn candidate_font_paths() -> Vec<PathBuf> {
-    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let Some(windir) = std::env::var_os("WINDIR").or_else(|| std::env::var_os("SystemRoot")) else {
+        return Vec::new();
+    };
     let fonts_dir = PathBuf::from(windir).join("Fonts");
     [
         "msyh.ttc",
@@ -160,6 +164,9 @@ mod tests {
             .x
         });
         // 6 个中文全角字符在 16pt 下宽度应显著大于豆腐块宽度
-        assert!(width > 70.0, "unexpected Chinese text layout width: {width}");
+        assert!(
+            width > 70.0,
+            "unexpected Chinese text layout width: {width}"
+        );
     }
 }

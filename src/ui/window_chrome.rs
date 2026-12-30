@@ -16,9 +16,7 @@ pub fn apply_win11_rounded_corners_once(applied: &mut bool) {
         DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
         DwmSetWindowAttribute,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetWindowThreadProcessId,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
     use windows::core::w;
 
     unsafe {
@@ -101,11 +99,23 @@ pub fn draw_window_controls_rtl(
     let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
 
     // 关闭（最右）
-    if draw_win_btn(ui, hover_bg, Some(Color32::from_rgb(232, 17, 35)), fg, |p, c, col| {
-        let r = 4.2;
-        p.line_segment([c + Vec2::new(-r, -r), c + Vec2::new(r, r)], Stroke::new(1.2, col));
-        p.line_segment([c + Vec2::new(r, -r), c + Vec2::new(-r, r)], Stroke::new(1.2, col));
-    }) {
+    if draw_win_btn(
+        ui,
+        hover_bg,
+        Some(Color32::from_rgb(232, 17, 35)),
+        fg,
+        |p, c, col| {
+            let r = 4.2;
+            p.line_segment(
+                [c + Vec2::new(-r, -r), c + Vec2::new(r, r)],
+                Stroke::new(1.2, col),
+            );
+            p.line_segment(
+                [c + Vec2::new(r, -r), c + Vec2::new(-r, r)],
+                Stroke::new(1.2, col),
+            );
+        },
+    ) {
         action = WindowControlAction::Close;
     }
 
@@ -115,11 +125,17 @@ pub fn draw_window_controls_rtl(
             let r1 = Rect::from_center_size(c + Vec2::new(-1.2, 1.2), Vec2::splat(7.2));
             p.rect_stroke(r1, 1.0, Stroke::new(1.15, col), egui::StrokeKind::Inside);
             p.line_segment(
-                [Pos2::new(r1.left() + 2.0, r1.top() - 2.2), Pos2::new(r1.right() + 2.2, r1.top() - 2.2)],
+                [
+                    Pos2::new(r1.left() + 2.0, r1.top() - 2.2),
+                    Pos2::new(r1.right() + 2.2, r1.top() - 2.2),
+                ],
                 Stroke::new(1.1, col),
             );
             p.line_segment(
-                [Pos2::new(r1.right() + 2.2, r1.top() - 2.2), Pos2::new(r1.right() + 2.2, r1.bottom() - 2.0)],
+                [
+                    Pos2::new(r1.right() + 2.2, r1.top() - 2.2),
+                    Pos2::new(r1.right() + 2.2, r1.bottom() - 2.0),
+                ],
                 Stroke::new(1.1, col),
             );
         } else {

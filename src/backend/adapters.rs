@@ -11,11 +11,17 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use windows::Win32::Foundation::NO_ERROR;
+use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
     FreeMibTable, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
     GetAdaptersAddresses, GetBestInterfaceEx, GetIfTable2, GetNetworkConnectivityHint,
+    IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, IF_TYPE_PPP, IF_TYPE_PROP_VIRTUAL,
+    IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, IF_TYPE_WWANPP, IF_TYPE_WWANPP2,
     IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2, MIB_IF_TABLE2,
+};
+use windows::Win32::NetworkManagement::Ndis::{
+    IfOperStatusUp, NdisPhysicalMedium802_3, NdisPhysicalMediumNative802_11,
+    NdisPhysicalMediumWirelessLan, NdisPhysicalMediumWirelessWan,
 };
 use windows::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, AF_UNSPEC, IN_ADDR, IN6_ADDR, NL_NETWORK_CONNECTIVITY_HINT, SOCKADDR,
@@ -29,62 +35,25 @@ use windows::core::{PCWSTR, w};
 
 use crate::types::{AdapterInfo, AdapterKind, TrafficRoute};
 
-/// Windows IANA 接口类型常量。
-const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
-const IF_TYPE_PPP: u32 = 23;
-const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
-const IF_TYPE_PROP_VIRTUAL: u32 = 53;
-const IF_TYPE_IEEE80211: u32 = 71;
-const IF_TYPE_TUNNEL: u32 = 131;
-const IF_TYPE_WWANPP: u32 = 243;
-const IF_TYPE_WWANPP2: u32 = 244;
+/// 软件名称是可维护的识别数据，协议和网卡属性仍由 Windows 提供。
+#[derive(serde::Deserialize, Default)]
+struct NetworkSignatures {
+    proxy_processes: HashSet<String>,
+    tunnel_keywords: Vec<String>,
+    virtual_keywords: Vec<String>,
+}
 
-/// 常见代理内核 / 本地转发客户端可执行文件名（小写 basename）。
-const KNOWN_PROXY_PROCESSES: &[&str] = &[
-    "mihomo.exe",
-    "mihomo-alpha.exe",
-    "clash.exe",
-    "clash-meta.exe",
-    "clash-verge.exe",
-    "clash-verge-service.exe",
-    "clash-nyanpasu.exe",
-    "clash-rs.exe",
-    "verge-mihomo.exe",
-    "flclash.exe",
-    "flclashcore.exe",
-    "xray.exe",
-    "v2ray.exe",
-    "v2rayn.exe",
-    "v2raya.exe",
-    "sing-box.exe",
-    "singbox.exe",
-    "nekobox_core.exe",
-    "nekoray_core.exe",
-    "hysteria.exe",
-    "hysteria2.exe",
-    "tuic-client.exe",
-    "trojan.exe",
-    "trojan-go.exe",
-    "ss-local.exe",
-    "sslocal.exe",
-    "shadowsocks.exe",
-    "naive.exe",
-    "brook.exe",
-    "gost.exe",
-    "privoxy.exe",
-    "tinyproxy.exe",
-    "mitmproxy.exe",
-    "mitmdump.exe",
-    "fiddler.exe",
-    "charles.exe",
-    "proxifier.exe",
-    "karing.exe",
-    "karingservice.exe",
-    "hiddifycli.exe",
-    "hiddify.exe",
-    "warp-svc.exe",
-    "tailscaled.exe",
-];
+const SIGNATURES: &str = include_str!("../../assets/network-signatures.json");
+
+fn signatures() -> &'static NetworkSignatures {
+    static DATA: std::sync::OnceLock<NetworkSignatures> = std::sync::OnceLock::new();
+    DATA.get_or_init(|| {
+        serde_json::from_str(SIGNATURES).unwrap_or_else(|err| {
+            tracing::error!("网卡识别数据不可用: {err}");
+            NetworkSignatures::default()
+        })
+    })
+}
 
 /// 网卡详细记录（含前缀掩码用于精确判定同子网 LAN）。
 #[derive(Debug, Clone)]
@@ -199,15 +168,16 @@ impl AdapterCatalog {
         local_listener_exe: Option<&str>,
     ) -> (TrafficRoute, Option<String>) {
         // 1. 多播 / 广播（含 mDNS 224.0.0.251、SSDP 239.255.255.250）
-        if is_multicast_or_broadcast(local.ip()) || is_multicast_or_broadcast(remote.ip()) {
+        if is_multicast_or_broadcast(local.ip())
+            || is_multicast_or_broadcast(remote.ip())
+            || self.is_directed_broadcast(if_idx, remote.ip())
+        {
             return (TrafficRoute::Multicast, None);
         }
 
         // 2. 明确的本地代理：命中系统代理端口 / 嗅探到 HTTP CONNECT 或 SOCKS5 / 对端是已知代理内核
         let listener_name = local_listener_exe.map(exe_basename);
-        let listener_is_proxy = listener_name
-            .as_deref()
-            .is_some_and(is_known_proxy_process);
+        let listener_is_proxy = listener_name.as_deref().is_some_and(is_known_proxy_process);
 
         if proxy_protocol_detected || self.matches_system_proxy(remote) || listener_is_proxy {
             return (TrafficRoute::LocalProxy, listener_name);
@@ -237,6 +207,20 @@ impl AdapterCatalog {
         (TrafficRoute::Direct, None)
     }
 
+    /// 定向广播由实际前缀决定，末字节为 255 的地址也可能是合法主机。
+    fn is_directed_broadcast(&self, if_idx: u32, target: IpAddr) -> bool {
+        let IpAddr::V4(ip) = target else { return false };
+        let bits = u32::from(ip);
+        if bits & 3 != 3 {
+            return false;
+        }
+        self.by_index.get(&if_idx).is_some_and(|adapter| {
+            adapter.ipv4_addrs.iter().any(|&(address, prefix)| {
+                (1..=30).contains(&prefix) && (u32::from(address) | (u32::MAX >> prefix)) == bits
+            })
+        })
+    }
+
     fn is_same_subnet(&self, if_idx: u32, target: IpAddr) -> bool {
         let IpAddr::V4(t4) = target else {
             return false;
@@ -262,7 +246,7 @@ impl AdapterCatalog {
 /// 判断给定程序名（小写 basename 或完整路径）是否属于常见代理客户端/内核。
 pub fn is_known_proxy_process(exe_or_name: &str) -> bool {
     let base = exe_basename(exe_or_name).to_ascii_lowercase();
-    KNOWN_PROXY_PROCESSES.contains(&base.as_str())
+    signatures().proxy_processes.contains(base.as_str())
 }
 
 fn exe_basename(exe_path: &str) -> String {
@@ -276,7 +260,7 @@ fn exe_basename(exe_path: &str) -> String {
 /// 判断是否为多播或广播 IP 地址。
 pub fn is_multicast_or_broadcast(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => v4.is_multicast() || v4.is_broadcast() || v4.octets()[3] == 255,
+        IpAddr::V4(v4) => v4.is_multicast() || v4.is_broadcast(),
         IpAddr::V6(v6) => v6.is_multicast(),
     }
 }
@@ -330,77 +314,40 @@ pub fn classify_adapter(
         description.to_ascii_lowercase()
     );
 
-    const TUN_VPN_KEYWORDS: &[&str] = &[
-        "wintun",
-        "wireguard",
-        "tap-windows",
-        "openvpn",
-        "tailscale",
-        "zerotier",
-        "clash",
-        "mihomo",
-        "sing-box",
-        "singbox",
-        "nekobox",
-        "nekoray",
-        "v2ray",
-        "cintun",
-        "anyconnect",
-        "fortinet",
-        "nordlynx",
-        "mullvad",
-        "cloudflare",
-        "warp",
-        "sstap",
-        "vpn",
-        "utun",
-        "tun ",
-        " tun",
-        "meta",
-        "flclash",
-        "hiddify",
-        "karing",
-        "leigod",
-    ];
     if if_type == IF_TYPE_TUNNEL
-        || TUN_VPN_KEYWORDS.iter().any(|kw| combined.contains(kw))
+        || signatures()
+            .tunnel_keywords
+            .iter()
+            .any(|kw| combined.contains(kw.as_str()))
         || (if_type == IF_TYPE_PPP && !hw_flag)
     {
         return (AdapterKind::TunVpn, false);
     }
 
-    const VIRTUAL_SWITCH_KEYWORDS: &[&str] = &[
-        "vethernet",
-        "hyper-v",
-        "wsl",
-        "vmware",
-        "virtualbox",
-        "vbox",
-        "docker",
-        "npcap",
-        "km-test",
-        "virtual",
-        "loopback",
-        "miniport",
-        "teredo",
-        "6to4",
-        "isatap",
-    ];
-    if VIRTUAL_SWITCH_KEYWORDS.iter().any(|kw| combined.contains(kw)) {
+    if signatures()
+        .virtual_keywords
+        .iter()
+        .any(|kw| combined.contains(kw.as_str()))
+    {
         return (AdapterKind::Virtual, false);
     }
 
-    // NDIS_PHYSICAL_MEDIUM: 1=WirelessLan, 8=WirelessWan, 9=Native802_11, 14=802_3
-    if if_type == IF_TYPE_IEEE80211 || phys_medium == 1 || phys_medium == 9 {
+    if if_type == IF_TYPE_IEEE80211
+        || phys_medium == NdisPhysicalMediumWirelessLan.0
+        || phys_medium == NdisPhysicalMediumNative802_11.0
+    {
         return (AdapterKind::Wifi, hw_flag);
     }
-    if if_type == IF_TYPE_WWANPP || if_type == IF_TYPE_WWANPP2 || phys_medium == 8 {
+    if if_type == IF_TYPE_WWANPP
+        || if_type == IF_TYPE_WWANPP2
+        || phys_medium == NdisPhysicalMediumWirelessWan.0
+    {
         return (AdapterKind::Cellular, hw_flag);
     }
     if if_type == IF_TYPE_PROP_VIRTUAL {
         return (AdapterKind::TunVpn, false);
     }
-    if if_type == IF_TYPE_ETHERNET_CSMACD || phys_medium == 14 {
+    if if_type == IF_TYPE_ETHERNET_CSMACD || phys_medium == NdisPhysicalMedium802_3.0 {
         if hw_flag {
             return (AdapterKind::Ethernet, true);
         }
@@ -426,9 +373,11 @@ fn query_if_table() -> HashMap<u32, AdapterRecord> {
         if GetIfTable2(&mut table_ptr) != NO_ERROR || table_ptr.is_null() {
             return map;
         }
-        let table = &*table_ptr;
-        let rows: &[MIB_IF_ROW2] =
-            std::slice::from_raw_parts(table.Table.as_ptr(), table.NumEntries as usize);
+        // Table 是尾随变长数组，直接从系统分配的表地址取得首行地址。
+        let rows: &[MIB_IF_ROW2] = std::slice::from_raw_parts(
+            std::ptr::addr_of!((*table_ptr).Table).cast(),
+            (*table_ptr).NumEntries as usize,
+        );
 
         for row in rows {
             let flags = row.InterfaceAndOperStatusFlags._bitfield;
@@ -446,7 +395,7 @@ fn query_if_table() -> HashMap<u32, AdapterRecord> {
                 &alias,
                 &description,
             );
-            let is_up = row.OperStatus.0 == 1;
+            let is_up = row.OperStatus == IfOperStatusUp;
             let tx = if row.TransmitLinkSpeed == u64::MAX {
                 0
             } else {
@@ -508,7 +457,7 @@ fn query_adapter_ips() -> AdapterIpMap {
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     unsafe {
         let mut size: u32 = 16 * 1024;
-        let mut buf = vec![0u8; size as usize];
+        let mut buf = vec![0u64; (size as usize).div_ceil(size_of::<u64>())];
         let mut ret = GetAdaptersAddresses(
             AF_UNSPEC.0 as u32,
             flags,
@@ -516,8 +465,8 @@ fn query_adapter_ips() -> AdapterIpMap {
             Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
             &mut size,
         );
-        if ret == 111 /* ERROR_BUFFER_OVERFLOW */ && size > 0 {
-            buf.resize(size as usize, 0);
+        if ret == ERROR_BUFFER_OVERFLOW.0 && size > 0 {
+            buf.resize((size as usize).div_ceil(size_of::<u64>()), 0);
             ret = GetAdaptersAddresses(
                 AF_UNSPEC.0 as u32,
                 flags,
@@ -554,7 +503,7 @@ fn query_adapter_ips() -> AdapterIpMap {
                     } else if family == AF_INET6 {
                         let sin6 = &*(sa_ptr as *const SOCKADDR_IN6);
                         let ip6 = Ipv6Addr::from(sin6.sin6_addr.u.Byte);
-                        let target_idx = if if_idx != 0 { if_idx } else { if_idx6 };
+                        let target_idx = if if_idx6 != 0 { if_idx6 } else { if_idx };
                         if target_idx != 0 {
                             out.entry(target_idx).or_default().1.push(ip6);
                         }
@@ -722,13 +671,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn embedded_network_signatures_are_valid() {
+        let data: NetworkSignatures = serde_json::from_str(SIGNATURES).unwrap();
+        assert!(!data.proxy_processes.is_empty());
+        assert!(!data.tunnel_keywords.is_empty() && !data.virtual_keywords.is_empty());
+        for value in data
+            .proxy_processes
+            .iter()
+            .chain(&data.tunnel_keywords)
+            .chain(&data.virtual_keywords)
+        {
+            assert!(!value.trim().is_empty());
+            assert_eq!(value, &value.to_ascii_lowercase());
+        }
+    }
+
+    #[test]
     fn parses_windows_proxy_server_formats() {
         let a = parse_proxy_server_str("127.0.0.1:7890");
         assert!(a.contains(&"127.0.0.1:7890".parse().unwrap()));
 
-        let b = parse_proxy_server_str(
-            "http=127.0.0.1:7890;https=127.0.0.1:7890;socks=localhost:7891",
-        );
+        let b =
+            parse_proxy_server_str("http=127.0.0.1:7890;https=127.0.0.1:7890;socks=localhost:7891");
         assert!(b.contains(&"127.0.0.1:7890".parse().unwrap()));
         assert!(b.contains(&"127.0.0.1:7891".parse().unwrap()));
         assert!(b.contains(&"[::1]:7891".parse().unwrap()));
@@ -741,11 +705,23 @@ mod tests {
             (AdapterKind::Wifi, true)
         );
         assert_eq!(
-            classify_adapter(IF_TYPE_ETHERNET_CSMACD, 14, true, "以太网", "Realtek PCIe GbE"),
+            classify_adapter(
+                IF_TYPE_ETHERNET_CSMACD,
+                14,
+                true,
+                "以太网",
+                "Realtek PCIe GbE"
+            ),
             (AdapterKind::Ethernet, true)
         );
         assert_eq!(
-            classify_adapter(IF_TYPE_PROP_VIRTUAL, 0, false, "Meta", "Wintun Userspace Tunnel"),
+            classify_adapter(
+                IF_TYPE_PROP_VIRTUAL,
+                0,
+                false,
+                "Meta",
+                "Wintun Userspace Tunnel"
+            ),
             (AdapterKind::TunVpn, false)
         );
         assert_eq!(
@@ -761,12 +737,36 @@ mod tests {
     }
 
     #[test]
+    fn directed_broadcast_uses_the_real_prefix() {
+        let mut catalog = AdapterCatalog::default();
+        catalog.by_index.insert(
+            4,
+            AdapterRecord {
+                info: AdapterInfo::default(),
+                ipv4_addrs: vec![
+                    (Ipv4Addr::new(192, 168, 0, 2), 23),
+                    (Ipv4Addr::new(10, 0, 0, 1), 26),
+                ],
+                ipv6_addrs: Vec::new(),
+            },
+        );
+        let host = "192.168.0.255".parse().unwrap();
+        assert!(!is_multicast_or_broadcast(host));
+        assert!(!catalog.is_directed_broadcast(4, host));
+        assert!(catalog.is_directed_broadcast(4, "192.168.1.255".parse().unwrap()));
+        assert!(catalog.is_directed_broadcast(4, "10.0.0.63".parse().unwrap()));
+        assert!(!catalog.is_directed_broadcast(5, "10.0.0.63".parse().unwrap()));
+    }
+
+    #[test]
     fn distinguishes_fake_ip_lan_multicast_and_direct() {
         assert!(is_fake_ip_range(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 5))));
         assert!(!is_fake_ip_range(IpAddr::V4(Ipv4Addr::new(198, 20, 0, 1))));
         assert!(is_lan_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))));
         assert!(is_lan_ip(IpAddr::V4(Ipv4Addr::new(172, 17, 112, 113))));
-        assert!(is_multicast_or_broadcast(IpAddr::V4(Ipv4Addr::new(224, 0, 0, 251))));
+        assert!(is_multicast_or_broadcast(IpAddr::V4(Ipv4Addr::new(
+            224, 0, 0, 251
+        ))));
         assert!(!is_lan_ip(IpAddr::V4(Ipv4Addr::new(140, 82, 114, 4))));
     }
 }

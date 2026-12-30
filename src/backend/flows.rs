@@ -1,29 +1,30 @@
 //! 5 元组流表、端口归属回退表、网卡/代理路由归因、进程级流量计数与单连接深度诊断追踪。
 
+mod ownership;
+mod view;
+
+#[cfg(test)]
+mod tests;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
 
-use chrono::Local;
+use chrono::Utc;
 use windows::Win32::System::Performance::QueryPerformanceFrequency;
 
 use super::adapters::AdapterCatalog;
-use super::app_meta::friendly_app_title;
-use super::estats::TcpQuality;
+use super::estats::{MAX_ESTATS_CONNS_PER_TICK, TcpQuality};
 use super::inspect::PacketInspect;
-use super::sockets::{
-    IPPROTO_TCP, SocketSnapshot, UNKNOWN_EXE, display_name, query_socket_tables, resolve_pid_path,
-};
+use super::sockets::{IPPROTO_TCP, SYSTEM_EXE, UNKNOWN_EXE, display_name};
 use crate::types::{
-    AdapterInfo, AdapterKind, ChildPidStats, ConnectionInfo, GLOBAL_HISTORY_LEN,
-    PROCESS_HISTORY_LEN, ProcessStats, TcpConnState, TrafficRoute,
+    AdapterInfo, AdapterKind, GLOBAL_HISTORY_LEN, PROCESS_HISTORY_LEN, ProcessStats, TcpConnState,
+    TrafficRoute,
 };
 
 /// 端口回退映射键：`(protocol, is_ipv6, local_port)`。
 type PortKey = (u8, bool, u16);
-
-fn port_key(protocol: u8, local: SocketAddr) -> PortKey {
-    (protocol, local.is_ipv6(), local.port())
-}
 
 /// 精确 5 元组连接键。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -63,9 +64,10 @@ pub struct TcpResetContext {
 }
 
 /// 活跃连接统计条目。
+#[derive(Default)]
 struct FlowEntry {
     pid: u32,
-    exe_path: String,
+    exe_path: Arc<str>,
     if_idx: u32,
     tcp_state: TcpConnState,
     service_name: Option<String>,
@@ -104,16 +106,37 @@ struct PidCounter {
 /// 单个可执行文件的流量与速率滚动计数器。
 #[derive(Default)]
 struct ExeCounter {
+    title: Option<String>,
     pid: u32,
     session_down: u64,
     session_up: u64,
     down_accum: u64,
     up_accum: u64,
+    // 查询或清空历史时可能提前结算当前采样段的一部分，不能影响下一次速率。
+    recorded_down: u64,
+    recorded_up: u64,
     last_down_rate: u64,
     last_up_rate: u64,
     down_history: Vec<u64>,
     up_history: Vec<u64>,
     pid_counters: HashMap<u32, PidCounter>,
+}
+
+impl ExeCounter {
+    fn take_delta(&mut self, exe: &str) -> Option<(String, String, u64, u64)> {
+        let down = self.down_accum.saturating_sub(self.recorded_down);
+        let up = self.up_accum.saturating_sub(self.recorded_up);
+        self.recorded_down = self.down_accum;
+        self.recorded_up = self.up_accum;
+        (down > 0 || up > 0).then(|| {
+            (
+                exe.into(),
+                self.title.clone().unwrap_or_else(|| display_name(exe)),
+                down,
+                up,
+            )
+        })
+    }
 }
 
 /// 每次 1 Hz 快照产出的完整数据。
@@ -149,13 +172,13 @@ const TCP_FLAG_ACK: u8 = 0x10;
 pub struct FlowTable {
     flows: HashMap<FlowKey, FlowEntry>,
     /// `(protocol, is_ipv6, local_port) -> (pid, exe_path)` 端口回退映射。
-    port_owners: HashMap<PortKey, (u32, String)>,
+    port_owners: HashMap<PortKey, (u32, Arc<str>)>,
     /// 自上次内核表全量刷新以来由 FLOW 事件学习到的新端口归属。
-    recent_port_owners: HashMap<PortKey, (u32, String)>,
+    recent_port_owners: HashMap<PortKey, (u32, Arc<str>)>,
     /// 本机监听端口反查表：`(protocol, port) -> (pid, exe_path)`。
     listeners: HashMap<(u8, u16), (u32, String)>,
-    counters: HashMap<String, ExeCounter>,
-    pid_cache: HashMap<u32, Option<String>>,
+    counters: HashMap<Arc<str>, ExeCounter>,
+    pid_cache: HashMap<u32, Option<Arc<str>>>,
     pid_cmdlines: HashMap<u32, Option<String>>,
     pid_services: HashMap<u32, HashSet<String>>,
     adapters: AdapterCatalog,
@@ -211,156 +234,25 @@ impl FlowTable {
         self.adapters = catalog;
     }
 
-    fn resolve_path(&mut self, pid: u32) -> Option<String> {
-        if let Some(cached) = self.pid_cache.get(&pid) {
-            return cached.clone();
-        }
-        let resolved = resolve_pid_path(pid);
-        self.pid_cache.insert(pid, resolved.clone());
-        resolved
+    /// 只复制未解析的路径。PE 文件访问由聚合线程在流表锁外完成。
+    pub(super) fn missing_titles(&self) -> Vec<Arc<str>> {
+        self.counters
+            .iter()
+            .filter(|(path, counter)| {
+                counter.title.is_none()
+                    && !matches!(path.as_ref(), SYSTEM_EXE | UNKNOWN_EXE)
+                    && !path.starts_with("pid:")
+            })
+            .map(|(path, _)| path.clone())
+            .collect()
     }
 
-    /// 由 WinDivert FLOW 事件注册新连接。
-    pub fn insert_flow(&mut self, protocol: u8, local: SocketAddr, remote: SocketAddr, pid: u32) {
-        self.insert_flow_inner(protocol, local, remote, pid, TcpConnState::Unknown, None, true);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn insert_flow_inner(
-        &mut self,
-        protocol: u8,
-        local: SocketAddr,
-        remote: SocketAddr,
-        pid: u32,
-        tcp_state: TcpConnState,
-        service_name: Option<String>,
-        recent: bool,
-    ) {
-        let exe_path = self.resolve_path(pid).unwrap_or_default();
-        let now_ts = Local::now().timestamp();
-        if let Some(ref svc) = service_name && pid != 0 {
-            self.pid_services.entry(pid).or_default().insert(svc.clone());
-        }
-        if !exe_path.is_empty() {
-            let c = self.counters.entry(exe_path.clone()).or_default();
-            c.pid = pid;
-            if pid != 0 {
-                c.pid_counters.entry(pid).or_default();
+    pub(super) fn set_titles(&mut self, titles: Vec<(Arc<str>, String)>) {
+        for (exe, title) in titles {
+            if let Some(counter) = self.counters.get_mut(&exe) {
+                counter.title = Some(title);
             }
-            self.note_port_owner(protocol, local, pid, exe_path.clone(), recent);
         }
-
-        let is_lb = local.ip().is_loopback() || remote.ip().is_loopback();
-        let key = FlowKey::new(protocol, local, remote);
-        if let Some(existing) = self.flows.get_mut(&key) {
-            existing.pid = pid;
-            if !exe_path.is_empty() {
-                existing.exe_path = exe_path;
-            }
-            if tcp_state != TcpConnState::Unknown {
-                existing.tcp_state = tcp_state;
-            }
-            if service_name.is_some() {
-                existing.service_name = service_name;
-            }
-            existing.ephemeral = false;
-            existing.last_active_ts = now_ts;
-        } else {
-            self.flows.insert(
-                key,
-                FlowEntry {
-                    pid,
-                    exe_path,
-                    if_idx: 0,
-                    tcp_state,
-                    service_name,
-                    domain: None,
-                    proxy_protocol: false,
-                    inspected_pkts: 0,
-                    syn_qpc: None,
-                    handshake_rtt_ms: None,
-                    last_out_seq: 0,
-                    last_out_ack: 0,
-                    last_in_seq: 0,
-                    last_in_ack: 0,
-                    is_loopback: is_lb,
-                    down_accum: 0,
-                    up_accum: 0,
-                    down_rate: 0,
-                    up_rate: 0,
-                    down_total: 0,
-                    up_total: 0,
-                    last_active_ts: now_ts,
-                    ephemeral: false,
-                },
-            );
-        }
-    }
-
-    fn insert_port_owner_inner(
-        &mut self,
-        protocol: u8,
-        local: SocketAddr,
-        pid: u32,
-        service_name: Option<String>,
-        recent: bool,
-    ) {
-        if let Some(svc) = service_name && pid != 0 {
-            self.pid_services.entry(pid).or_default().insert(svc);
-        }
-        let Some(exe_path) = self.resolve_path(pid) else {
-            return;
-        };
-        if exe_path.is_empty() {
-            return;
-        }
-        let c = self.counters.entry(exe_path.clone()).or_default();
-        c.pid = pid;
-        if pid != 0 {
-            c.pid_counters.entry(pid).or_default();
-        }
-        self.note_port_owner(protocol, local, pid, exe_path, recent);
-    }
-
-    fn note_port_owner(
-        &mut self,
-        protocol: u8,
-        local: SocketAddr,
-        pid: u32,
-        exe: String,
-        recent: bool,
-    ) {
-        if local.port() == 0 {
-            return;
-        }
-        let key = port_key(protocol, local);
-        if recent {
-            self.recent_port_owners.insert(key, (pid, exe.clone()));
-        }
-        self.port_owners.insert(key, (pid, exe));
-    }
-
-    /// 移除已关闭的 5 元组连接（保留端口回退映射，由下次全量表刷新自然清理）。
-    pub fn remove_flow(&mut self, protocol: u8, local: SocketAddr, remote: SocketAddr) {
-        self.flows.remove(&FlowKey::new(protocol, local, remote));
-    }
-
-    /// 查找数据包的归属程序路径（三层回退：精确 5 元组 → 反向 5 元组 → 本地端口回退表）。
-    pub fn lookup_owner(
-        &self,
-        protocol: u8,
-        local: SocketAddr,
-        remote: SocketAddr,
-    ) -> Option<(u32, String)> {
-        if let Some(entry) = self
-            .flows
-            .get(&FlowKey::new(protocol, local, remote))
-            .or_else(|| self.flows.get(&FlowKey::new(protocol, remote, local)))
-            && !entry.exe_path.is_empty()
-        {
-            return Some((entry.pid, entry.exe_path.clone()));
-        }
-        self.port_owners.get(&port_key(protocol, local)).cloned()
     }
 
     /// 判断指定连接是否还需要执行首包协议嗅探（已拿到域名或超过首包上限则直接跳过，零热路径负担）。
@@ -379,10 +271,12 @@ impl FlowTable {
     }
 
     /// 读取指定 TCP 连接的最后观测序列号，用于 `KillConnection` 构造双向 RST。
-    pub fn tcp_reset_context(&self, local: SocketAddr, remote: SocketAddr) -> Option<TcpResetContext> {
-        let entry = self
-            .flows
-            .get(&FlowKey::new(IPPROTO_TCP, local, remote))?;
+    pub fn tcp_reset_context(
+        &self,
+        local: SocketAddr,
+        remote: SocketAddr,
+    ) -> Option<TcpResetContext> {
+        let entry = self.flows.get(&FlowKey::new(IPPROTO_TCP, local, remote))?;
         if entry.last_out_seq == 0 && entry.last_in_seq == 0 {
             return None;
         }
@@ -403,18 +297,30 @@ impl FlowTable {
             .iter()
             .filter(|(k, e)| {
                 k.protocol == IPPROTO_TCP
-                    && e.exe_path == key_lc
+                    && e.exe_path.as_ref() == key_lc
                     && !e.is_loopback
-                    && matches!(e.tcp_state, TcpConnState::Established | TcpConnState::Unknown)
+                    && matches!(
+                        e.tcp_state,
+                        TcpConnState::Established | TcpConnState::Unknown
+                    )
             })
             .map(|(k, e)| {
                 (
                     (k.local, k.remote),
-                    e.down_rate + e.up_rate + e.down_total + e.up_total,
+                    e.down_rate
+                        .saturating_add(e.up_rate)
+                        .saturating_add(e.down_total)
+                        .saturating_add(e.up_total),
                 )
             })
             .collect();
-        out.sort_by_key(|b| std::cmp::Reverse(b.1));
+        let priority =
+            |&(pair, weight): &((SocketAddr, SocketAddr), u64)| (std::cmp::Reverse(weight), pair);
+        if out.len() > MAX_ESTATS_CONNS_PER_TICK {
+            out.select_nth_unstable_by_key(MAX_ESTATS_CONNS_PER_TICK, priority);
+            out.truncate(MAX_ESTATS_CONNS_PER_TICK);
+        }
+        out.sort_unstable_by_key(priority);
         out.into_iter().map(|(pair, _)| pair).collect()
     }
 
@@ -441,7 +347,10 @@ impl FlowTable {
             Some(p) if !p.is_empty() => p,
             _ => UNKNOWN_EXE,
         };
-        let c = self.counters.entry(target_exe.to_string()).or_default();
+        let c = match self.counters.get_mut(target_exe) {
+            Some(counter) => counter,
+            None => self.counters.entry(Arc::from(target_exe)).or_default(),
+        };
         if pid != 0 {
             c.pid = pid;
             let pc = c.pid_counters.entry(pid).or_default();
@@ -456,46 +365,35 @@ impl FlowTable {
 
         // 同时累计到对应 5 元组连接明细
         if let Some((proto, local, remote)) = flow_tuple {
-            let now_ts = Local::now().timestamp();
+            let now_ts = Utc::now().timestamp();
             let k1 = FlowKey::new(proto, local, remote);
             let k2 = FlowKey::new(proto, remote, local);
-            if let Some(entry) = self.flows.get_mut(&k1) {
-                update_flow_packet_state(
-                    entry, if_idx, down, up, outbound, tcp_meta, inspect, now_ts, qpc_freq,
-                );
-            } else if let Some(entry) = self.flows.get_mut(&k2) {
+            let entry = match self.flows.get_mut(&k1) {
+                Some(entry) => Some(entry),
+                None => self.flows.get_mut(&k2),
+            };
+            if let Some(entry) = entry {
+                // 已排队的包仍属于原程序，不能把它的统计与协议状态写入复用后的连接。
+                if entry.pid != pid
+                    || (!entry.exe_path.is_empty() && entry.exe_path.as_ref() != target_exe)
+                {
+                    return;
+                }
                 update_flow_packet_state(
                     entry, if_idx, down, up, outbound, tcp_meta, inspect, now_ts, qpc_freq,
                 );
             } else if target_exe != UNKNOWN_EXE {
                 let mut entry = FlowEntry {
                     pid,
-                    exe_path: target_exe.to_string(),
+                    exe_path: target_exe.into(),
                     if_idx,
                     tcp_state: if proto == IPPROTO_TCP {
                         TcpConnState::Established
                     } else {
                         TcpConnState::Unknown
                     },
-                    service_name: None,
-                    domain: None,
-                    proxy_protocol: false,
-                    inspected_pkts: 0,
-                    syn_qpc: None,
-                    handshake_rtt_ms: None,
-                    last_out_seq: 0,
-                    last_out_ack: 0,
-                    last_in_seq: 0,
-                    last_in_ack: 0,
-                    is_loopback: false,
-                    down_accum: 0,
-                    up_accum: 0,
-                    down_rate: 0,
-                    up_rate: 0,
-                    down_total: 0,
-                    up_total: 0,
-                    last_active_ts: now_ts,
                     ephemeral: true,
+                    ..Default::default()
                 };
                 update_flow_packet_state(
                     &mut entry, if_idx, down, up, outbound, tcp_meta, inspect, now_ts, qpc_freq,
@@ -539,12 +437,11 @@ impl FlowTable {
                 }
             };
 
-        let Some((client_pid, client_exe)) =
-            self.lookup_owner(proto, client_local, client_remote)
+        let Some((client_pid, client_exe)) = self.lookup_owner(proto, client_local, client_remote)
         else {
             return;
         };
-        if client_exe.is_empty() || client_exe == UNKNOWN_EXE {
+        if client_exe.is_empty() || client_exe.as_ref() == UNKNOWN_EXE {
             return;
         }
         // 跳过同进程自连内部 IPC
@@ -556,7 +453,7 @@ impl FlowTable {
         }
 
         let (down, up) = if is_client_up { (0, len) } else { (len, 0) };
-        let now_ts = Local::now().timestamp();
+        let now_ts = Utc::now().timestamp();
         let key = FlowKey::new(proto, client_local, client_remote);
 
         let entry = self.flows.entry(key).or_insert_with(|| FlowEntry {
@@ -568,25 +465,8 @@ impl FlowTable {
             } else {
                 TcpConnState::Unknown
             },
-            service_name: None,
-            domain: None,
-            proxy_protocol: false,
-            inspected_pkts: 0,
-            syn_qpc: None,
-            handshake_rtt_ms: None,
-            last_out_seq: 0,
-            last_out_ack: 0,
-            last_in_seq: 0,
-            last_in_ack: 0,
-            is_loopback: true,
-            down_accum: 0,
-            up_accum: 0,
-            down_rate: 0,
-            up_rate: 0,
-            down_total: 0,
-            up_total: 0,
-            last_active_ts: now_ts,
             ephemeral: true,
+            ..Default::default()
         });
 
         entry.is_loopback = true;
@@ -626,153 +506,49 @@ impl FlowTable {
         }
     }
 
-    pub fn known_pid_paths(&self) -> HashMap<u32, Option<String>> {
-        self.pid_cache.clone()
+    /// 只结算尚未进入历史的字节，不推进速率或波形。
+    pub fn take_history_deltas(&mut self) -> Vec<(String, String, u64, u64)> {
+        self.counters
+            .iter_mut()
+            .filter_map(|(exe, c)| c.take_delta(exe))
+            .collect()
     }
 
-    /// 应用在锁外采集到的系统 Socket 表快照（含 TCP 状态、系统服务名、监听表与进程命令行）。
-    pub fn apply_socket_snapshot(&mut self, snap: SocketSnapshot) -> usize {
-        for (pid, path) in snap.resolved {
-            self.pid_cache.entry(pid).or_insert(path);
-        }
-        for (pid, cmd) in snap.cmdlines {
-            self.pid_cmdlines.entry(pid).or_insert(cmd);
-        }
-        if !snap.listeners.is_empty() || snap.complete {
-            self.listeners = snap.listeners;
-        }
-
-        if snap.complete {
-            let mut fresh = HashMap::new();
-            let mut active_pids: HashSet<u32> = HashSet::with_capacity(snap.rows.len());
-            for row in &snap.rows {
-                if row.pid != 0 {
-                    active_pids.insert(row.pid);
-                }
-                if row.local.port() == 0 {
-                    continue;
-                }
-                if let Some(exe) = self.resolve_path(row.pid) {
-                    fresh.insert(port_key(row.protocol, row.local), (row.pid, exe));
-                }
-            }
-            let recent: Vec<_> = self.recent_port_owners.drain().collect();
-            for (k, v) in recent {
-                if v.0 != 0 {
-                    active_pids.insert(v.0);
-                }
-                fresh.insert(k, v);
-            }
-            self.port_owners = fresh;
-
-            let active_tcp: HashSet<FlowKey> = snap
-                .rows
-                .iter()
-                .filter_map(|r| r.remote.map(|rem| FlowKey::new(r.protocol, r.local, rem)))
-                .collect();
-            let now_ts = Local::now().timestamp();
-            self.flows.retain(|k, entry| {
-                let keep = if entry.ephemeral {
-                    now_ts - entry.last_active_ts <= EPHEMERAL_TTL_SECS
-                } else if k.protocol == IPPROTO_TCP {
-                    active_tcp.contains(k) || now_ts - entry.last_active_ts <= 5
-                } else {
-                    now_ts - entry.last_active_ts <= 60
-                };
-                if keep && entry.pid != 0 {
-                    active_pids.insert(entry.pid);
-                }
-                keep
-            });
-
-            for &(pid, _) in self.listeners.values() {
-                if pid != 0 {
-                    active_pids.insert(pid);
-                }
-            }
-
-            // 定期回收已退出进程的 PID 路径/命令行/服务缓存，防止长期运行导致内存缓慢膨胀
-            if self.pid_cache.len() > 256 {
-                self.pid_cache.retain(|pid, _| active_pids.contains(pid));
-            }
-            if self.pid_cmdlines.len() > 128 {
-                self.pid_cmdlines.retain(|pid, _| active_pids.contains(pid));
-            }
-            if self.pid_services.len() > 128 {
-                self.pid_services.retain(|pid, _| active_pids.contains(pid));
-            }
-            for counter in self.counters.values_mut() {
-                if counter.pid_counters.len() > 16 {
-                    counter.pid_counters.retain(|pid, pc| {
-                        active_pids.contains(pid)
-                            || pc.session_down > 0
-                            || pc.session_up > 0
-                            || pc.down_accum > 0
-                            || pc.up_accum > 0
-                    });
-                }
-            }
-        }
-
-        for row in &snap.rows {
-            match row.remote {
-                Some(remote) if !remote.ip().is_unspecified() && remote.port() != 0 => {
-                    self.insert_flow_inner(
-                        row.protocol,
-                        row.local,
-                        remote,
-                        row.pid,
-                        row.tcp_state,
-                        row.service_name.clone(),
-                        false,
-                    );
-                }
-                _ => {
-                    self.insert_port_owner_inner(
-                        row.protocol,
-                        row.local,
-                        row.pid,
-                        row.service_name.clone(),
-                        false,
-                    );
-                }
-            }
-        }
-        snap.rows.len()
-    }
-
-    /// 启动时引导加载网卡画像与现有连接。
-    pub fn bootstrap(&mut self) {
-        self.adapters = AdapterCatalog::refresh();
-        let snap = query_socket_tables(&self.known_pid_paths());
-        let n = self.apply_socket_snapshot(snap);
-        tracing::info!(
-            "bootstrapped {} adapters, {} existing socket entries (tun={}, proxy={:?})",
-            self.adapters.by_index.len(),
-            n,
-            self.adapters.has_tun_adapter,
-            self.adapters.system_proxy_display
-        );
-    }
-
-    /// 清零本次打开工具后的累计流量（不清除活跃连接归属关系）。
-    pub fn reset_session(&mut self) {
+    /// 清零会话前先保留最后一个采样间隔内的历史增量。
+    pub fn reset_session(&mut self) -> Vec<(String, String, u64, u64)> {
+        let deltas = self.take_history_deltas();
+        self.adapter_accum.clear();
         self.session_total_down = 0;
         self.session_total_up = 0;
+        self.global_down_hist.make_contiguous().fill(0);
+        self.global_up_hist.make_contiguous().fill(0);
+        self.last_adapter_rates.clear();
+        self.last_total_down_rate = 0;
+        self.last_total_up_rate = 0;
         for c in self.counters.values_mut() {
+            c.down_accum = 0;
+            c.up_accum = 0;
+            c.recorded_down = 0;
+            c.recorded_up = 0;
             c.session_down = 0;
             c.session_up = 0;
+            c.last_down_rate = 0;
+            c.last_up_rate = 0;
             c.down_history.clear();
             c.up_history.clear();
             for pc in c.pid_counters.values_mut() {
-                pc.session_down = 0;
-                pc.session_up = 0;
+                *pc = PidCounter::default();
             }
         }
         for f in self.flows.values_mut() {
+            f.down_rate = 0;
+            f.up_rate = 0;
+            f.down_accum = 0;
+            f.up_accum = 0;
             f.down_total = 0;
             f.up_total = 0;
         }
+        deltas
     }
 
     /// 每秒执行一次完整快照（兼容测试与可见窗口路径）。
@@ -784,45 +560,65 @@ impl FlowTable {
         self.snapshot_with_detail(estats, true)
     }
 
-    /// 每秒执行一次：结算速率、推进 60 秒全局/进程历史、计算物理总吞吐与 SQLite 增量。
-    ///
-    /// 当 `detailed == false`（窗口隐藏在托盘）时跳过构建 UI 专属的进程/连接详情树，
-    /// 仅产出配额所需的 `session_totals`、落盘 `deltas` 与托盘速率摘要，大幅降低后台内存分配。
+    #[cfg(test)]
     pub fn snapshot_with_detail(
         &mut self,
         estats: &HashMap<(SocketAddr, SocketAddr), TcpQuality>,
         detailed: bool,
     ) -> FlowSnapshotOut {
-        let now_ts = Local::now().timestamp();
+        self.sample(estats, detailed, Duration::from_secs(1))
+    }
+
+    /// 按实际时间间隔换算速率，历史和配额始终使用未折算的字节数。托盘模式跳过详情树。
+    pub fn sample(
+        &mut self,
+        estats: &HashMap<(SocketAddr, SocketAddr), TcpQuality>,
+        detailed: bool,
+        elapsed: Duration,
+    ) -> FlowSnapshotOut {
+        let scale = if elapsed.is_zero() {
+            1.0
+        } else {
+            1.0 / elapsed.as_secs_f64()
+        };
+        let rate = |bytes: u64| (bytes as f64 * scale).round() as u64;
+        let now_ts = Utc::now().timestamp();
         self.flows
             .retain(|_, f| !f.ephemeral || now_ts - f.last_active_ts <= EPHEMERAL_TTL_SECS);
 
         // 1. 结算网卡实时速率并计算物理网卡去重总速率
         let adapter_rates = std::mem::take(&mut self.adapter_accum);
-        let mut hw_down_rate = 0u64;
-        let mut hw_up_rate = 0u64;
+        let mut hardware_down_bytes = 0u64;
+        let mut hardware_up_bytes = 0u64;
         let mut has_hw_adapter = false;
 
         for rec in self.adapters.by_index.values() {
             if rec.info.kind == AdapterKind::Loopback {
                 continue;
             }
-            let (d, u) = adapter_rates.get(&rec.info.if_idx).copied().unwrap_or((0, 0));
+            let (d, u) = adapter_rates
+                .get(&rec.info.if_idx)
+                .copied()
+                .unwrap_or((0, 0));
             if (rec.info.is_up || d > 0 || u > 0)
                 && rec.info.is_hardware
                 && rec.info.kind.is_physical()
             {
                 has_hw_adapter = true;
-                hw_down_rate = hw_down_rate.saturating_add(d);
-                hw_up_rate = hw_up_rate.saturating_add(u);
+                hardware_down_bytes = hardware_down_bytes.saturating_add(d);
+                hardware_up_bytes = hardware_up_bytes.saturating_add(u);
             }
         }
-        self.last_adapter_rates = adapter_rates;
+        self.last_adapter_rates.clear();
+        for (index, (down, up)) in adapter_rates {
+            self.last_adapter_rates
+                .insert(index, (rate(down), rate(up)));
+        }
 
         // 2. 结算连接级速率
         for entry in self.flows.values_mut() {
-            entry.down_rate = entry.down_accum;
-            entry.up_rate = entry.up_accum;
+            entry.down_rate = rate(entry.down_accum);
+            entry.up_rate = rate(entry.up_accum);
             entry.down_total = entry.down_total.saturating_add(entry.down_accum);
             entry.up_total = entry.up_total.saturating_add(entry.up_accum);
             entry.down_accum = 0;
@@ -831,17 +627,25 @@ impl FlowTable {
 
         // 3. 结算进程级速率、60 秒滚动曲线、SQLite 增量与配额基线
         let mut deltas = Vec::new();
-        let mut session_totals = HashMap::with_capacity(self.counters.len());
-        let mut sum_proc_down_rate = 0u64;
-        let mut sum_proc_up_rate = 0u64;
+        let mut session_totals =
+            HashMap::with_capacity(if detailed { 0 } else { self.counters.len() });
+        let mut process_down_bytes = 0u64;
+        let mut process_up_bytes = 0u64;
 
         for (exe, c) in self.counters.iter_mut() {
-            let down_rate = c.down_accum;
-            let up_rate = c.up_accum;
+            if let Some(delta) = c.take_delta(exe) {
+                deltas.push(delta);
+            }
+            c.recorded_down = 0;
+            c.recorded_up = 0;
+            let down_rate = rate(c.down_accum);
+            let up_rate = rate(c.up_accum);
             c.last_down_rate = down_rate;
             c.last_up_rate = up_rate;
-            c.session_down = c.session_down.saturating_add(down_rate);
-            c.session_up = c.session_up.saturating_add(up_rate);
+            process_down_bytes = process_down_bytes.saturating_add(c.down_accum);
+            process_up_bytes = process_up_bytes.saturating_add(c.up_accum);
+            c.session_down = c.session_down.saturating_add(c.down_accum);
+            c.session_up = c.session_up.saturating_add(c.up_accum);
             c.down_accum = 0;
             c.up_accum = 0;
 
@@ -851,36 +655,32 @@ impl FlowTable {
             for pc in c.pid_counters.values_mut() {
                 let cdr = pc.down_accum;
                 let cur = pc.up_accum;
-                pc.last_down_rate = cdr;
-                pc.last_up_rate = cur;
+                pc.last_down_rate = rate(cdr);
+                pc.last_up_rate = rate(cur);
                 pc.session_down = pc.session_down.saturating_add(cdr);
                 pc.session_up = pc.session_up.saturating_add(cur);
                 pc.down_accum = 0;
                 pc.up_accum = 0;
             }
 
-            sum_proc_down_rate = sum_proc_down_rate.saturating_add(down_rate);
-            sum_proc_up_rate = sum_proc_up_rate.saturating_add(up_rate);
-
-            session_totals.insert(exe.clone(), c.session_down.saturating_add(c.session_up));
-            if down_rate > 0 || up_rate > 0 {
-                let display_title = friendly_app_title(exe);
-                deltas.push((exe.clone(), display_title, down_rate, up_rate));
+            if !detailed {
+                session_totals.insert(exe.to_string(), c.session_down.saturating_add(c.session_up));
             }
         }
 
         // 若本机存在活跃物理网卡，则顶栏全局速率仅汇总物理网卡，彻底消除 TUN/本地代理双计；
         // 在纯虚拟网卡环境或单测中自动回退到进程累计。
-        let (total_down_rate, total_up_rate) = if has_hw_adapter {
-            (hw_down_rate, hw_up_rate)
+        let (down_bytes, up_bytes) = if has_hw_adapter {
+            (hardware_down_bytes, hardware_up_bytes)
         } else {
-            (sum_proc_down_rate, sum_proc_up_rate)
+            (process_down_bytes, process_up_bytes)
         };
 
+        let (total_down_rate, total_up_rate) = (rate(down_bytes), rate(up_bytes));
         self.last_total_down_rate = total_down_rate;
         self.last_total_up_rate = total_up_rate;
-        self.session_total_down = self.session_total_down.saturating_add(total_down_rate);
-        self.session_total_up = self.session_total_up.saturating_add(total_up_rate);
+        self.session_total_down = self.session_total_down.saturating_add(down_bytes);
+        self.session_total_up = self.session_total_up.saturating_add(up_bytes);
 
         self.global_down_hist.push_back(total_down_rate);
         while self.global_down_hist.len() > GLOBAL_HISTORY_LEN {
@@ -910,293 +710,8 @@ impl FlowTable {
         }
 
         let mut out = self.build_ui_view(estats);
-        out.session_totals = session_totals;
         out.deltas = deltas;
         out
-    }
-
-    /// 基于最近一次已结算的计数器状态构建完整 UI 视图（不重复累加字节、不推进历史序列）。
-    ///
-    /// 用于主窗口从托盘恢复显示时立即向界面回填完整进程与连接表。
-    pub fn build_ui_view(
-        &mut self,
-        estats: &HashMap<(SocketAddr, SocketAddr), TcpQuality>,
-    ) -> FlowSnapshotOut {
-        let mut adapters_out: Vec<AdapterInfo> = self
-            .adapters
-            .by_index
-            .values()
-            .filter(|rec| {
-                let (d, u) = self
-                    .last_adapter_rates
-                    .get(&rec.info.if_idx)
-                    .copied()
-                    .unwrap_or((0, 0));
-                rec.info.kind != AdapterKind::Loopback && (rec.info.is_up || d > 0 || u > 0)
-            })
-            .map(|rec| {
-                let mut info = rec.info.clone();
-                let (d, u) = self
-                    .last_adapter_rates
-                    .get(&info.if_idx)
-                    .copied()
-                    .unwrap_or((0, 0));
-                info.down_rate = d;
-                info.up_rate = u;
-                info
-            })
-            .collect();
-
-        // 按「物理网卡 -> TUN/VPN -> 虚拟网卡」+ 名称字典序稳定排序，
-        // 避免网卡实时速率波动导致下拉列表与悬浮卡片每秒跳动错位。
-        adapters_out.sort_by(|a, b| {
-            let tier = |ad: &AdapterInfo| -> u8 {
-                if ad.is_hardware && ad.kind.is_physical() {
-                    0
-                } else if ad.kind == AdapterKind::TunVpn {
-                    1
-                } else {
-                    2
-                }
-            };
-            tier(a)
-                .cmp(&tier(b))
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                .then_with(|| a.if_idx.cmp(&b.if_idx))
-        });
-
-        let mut conns_by_exe: HashMap<String, Vec<ConnectionInfo>> = HashMap::new();
-        for (key, entry) in self.flows.iter_mut() {
-            if entry.exe_path.is_empty() {
-                continue;
-            }
-
-            if entry.if_idx == 0 && !entry.is_loopback && !self.adapters.by_index.is_empty() {
-                entry.if_idx = self
-                    .adapters
-                    .resolve_if_idx(key.local.ip(), Some(key.remote.ip()));
-            }
-            let (adapter_name, adapter_kind) = self.adapters.adapter_name_and_kind(entry.if_idx);
-
-            let listener_exe = if key.remote.ip().is_loopback() {
-                self.listeners
-                    .get(&(key.protocol, key.remote.port()))
-                    .map(|(_, ex)| ex.as_str())
-            } else {
-                None
-            };
-            let (route, proxy_peer) = self.adapters.classify_route(
-                entry.if_idx,
-                key.local,
-                key.remote,
-                entry.proxy_protocol,
-                listener_exe,
-            );
-
-            let quality = estats.get(&(key.local, key.remote)).copied();
-            let rtt_ms = quality
-                .and_then(|q| q.rtt_ms)
-                .or(entry.handshake_rtt_ms);
-            let min_rtt_ms = quality
-                .and_then(|q| q.min_rtt_ms)
-                .or(entry.handshake_rtt_ms);
-            let retrans_pkts = quality.map_or(0, |q| q.retrans_pkts);
-            let retrans_pct = quality.and_then(|q| q.retrans_pct);
-
-            conns_by_exe
-                .entry(entry.exe_path.clone())
-                .or_default()
-                .push(ConnectionInfo {
-                    protocol: key.protocol,
-                    local: key.local,
-                    remote: Some(key.remote),
-                    pid: entry.pid,
-                    if_idx: entry.if_idx,
-                    adapter_name,
-                    adapter_kind,
-                    route,
-                    domain: entry.domain.clone(),
-                    proxy_peer,
-                    tcp_state: entry.tcp_state,
-                    service_name: entry.service_name.clone(),
-                    rtt_ms,
-                    min_rtt_ms,
-                    retrans_pkts,
-                    retrans_pct,
-                    down_rate: entry.down_rate,
-                    up_rate: entry.up_rate,
-                    down_total: entry.down_total,
-                    up_total: entry.up_total,
-                    last_active_ts: entry.last_active_ts,
-                });
-        }
-
-        for list in conns_by_exe.values_mut() {
-            list.sort_by(|a, b| {
-                let ra = a.down_rate.saturating_add(a.up_rate);
-                let rb = b.down_rate.saturating_add(b.up_rate);
-                rb.cmp(&ra)
-                    .then_with(|| {
-                        b.down_total
-                            .saturating_add(b.up_total)
-                            .cmp(&a.down_total.saturating_add(a.up_total))
-                    })
-                    .then_with(|| b.last_active_ts.cmp(&a.last_active_ts))
-            });
-            if list.len() > MAX_CONNS_PER_APP {
-                list.truncate(MAX_CONNS_PER_APP);
-            }
-        }
-
-        let mut processes = HashMap::with_capacity(self.counters.len());
-        let mut session_totals = HashMap::with_capacity(self.counters.len());
-
-        for (exe, c) in &self.counters {
-            let name = display_name(exe);
-            let display_title = friendly_app_title(exe);
-            let conns = conns_by_exe.remove(exe).unwrap_or_default();
-            let connection_count = conns.len();
-
-            let mut adapter_weights: HashMap<u32, u64> = HashMap::new();
-            let mut route_weights: HashMap<TrafficRoute, u64> = HashMap::new();
-            let mut direct_rate = 0u64;
-            let mut proxy_rate = 0u64;
-            let mut lan_rate = 0u64;
-            let mut service_set: HashSet<String> = HashSet::new();
-            let mut pid_conn_counts: HashMap<u32, usize> = HashMap::new();
-
-            for cn in &conns {
-                if cn.pid != 0 {
-                    *pid_conn_counts.entry(cn.pid).or_default() += 1;
-                }
-                if let Some(ref svc) = cn.service_name {
-                    service_set.insert(svc.clone());
-                }
-                let r_sum = cn.down_rate.saturating_add(cn.up_rate);
-                let weight = r_sum
-                    .saturating_mul(1000)
-                    .saturating_add(cn.down_total.saturating_add(cn.up_total))
-                    .saturating_add(1);
-
-                if cn.if_idx != 0 && cn.adapter_kind != AdapterKind::Loopback {
-                    *adapter_weights.entry(cn.if_idx).or_default() += weight;
-                }
-                *route_weights.entry(cn.route).or_default() += weight;
-
-                match cn.route {
-                    TrafficRoute::Direct => direct_rate = direct_rate.saturating_add(r_sum),
-                    TrafficRoute::TunProxy | TrafficRoute::LocalProxy => {
-                        proxy_rate = proxy_rate.saturating_add(r_sum)
-                    }
-                    TrafficRoute::Lan => lan_rate = lan_rate.saturating_add(r_sum),
-                    _ => {}
-                }
-            }
-
-            let mut adapter_list: Vec<(u32, u64)> = adapter_weights.into_iter().collect();
-            adapter_list.sort_by_key(|b| std::cmp::Reverse(b.1));
-            let primary_adapter_idx = adapter_list.first().map_or(0, |&(id, _)| id);
-            let (primary_adapter_name, primary_adapter_kind) =
-                self.adapters.adapter_name_and_kind(primary_adapter_idx);
-            let adapters_used: Vec<u32> = adapter_list.into_iter().map(|(id, _)| id).collect();
-
-            let mut route_list: Vec<(TrafficRoute, u64)> = route_weights.into_iter().collect();
-            route_list.sort_by_key(|b| std::cmp::Reverse(b.1));
-            let routes_used: Vec<TrafficRoute> = route_list.into_iter().map(|(r, _)| r).collect();
-
-            let mut children: Vec<ChildPidStats> = Vec::with_capacity(c.pid_counters.len());
-            for (&child_pid, pc) in &c.pid_counters {
-                let cc = pid_conn_counts.get(&child_pid).copied().unwrap_or(0);
-                let pid_svc = self.pid_services.get(&child_pid).and_then(|set| {
-                    let mut v: Vec<&str> = set.iter().map(|s| s.as_str()).collect();
-                    v.sort_unstable();
-                    for s in &v {
-                        service_set.insert((*s).to_string());
-                    }
-                    if v.is_empty() { None } else { Some(v.join(", ")) }
-                });
-                let cmdline = self.pid_cmdlines.get(&child_pid).and_then(|o| o.clone());
-
-                if cc > 0
-                    || pc.session_down > 0
-                    || pc.session_up > 0
-                    || pc.last_down_rate > 0
-                    || pc.last_up_rate > 0
-                {
-                    children.push(ChildPidStats {
-                        pid: child_pid,
-                        down_rate: pc.last_down_rate,
-                        up_rate: pc.last_up_rate,
-                        session_down: pc.session_down,
-                        session_up: pc.session_up,
-                        connection_count: cc,
-                        service_name: pid_svc,
-                        command_line: cmdline,
-                    });
-                }
-            }
-            children.sort_by(|a, b| {
-                b.down_rate
-                    .saturating_add(b.up_rate)
-                    .cmp(&a.down_rate.saturating_add(a.up_rate))
-                    .then_with(|| b.session_total().cmp(&a.session_total()))
-                    .then_with(|| b.connection_count.cmp(&a.connection_count))
-            });
-
-            let mut services: Vec<String> = service_set.into_iter().collect();
-            services.sort();
-            let command_line = children
-                .iter()
-                .find_map(|ch| ch.command_line.clone())
-                .or_else(|| self.pid_cmdlines.get(&c.pid).and_then(|o| o.clone()));
-
-            session_totals.insert(exe.clone(), c.session_down.saturating_add(c.session_up));
-            processes.insert(
-                exe.clone(),
-                ProcessStats {
-                    pid: c.pid,
-                    exe_path: exe.clone(),
-                    name,
-                    display_title,
-                    down_rate: c.last_down_rate,
-                    up_rate: c.last_up_rate,
-                    session_down: c.session_down,
-                    session_up: c.session_up,
-                    down_history: c.down_history.clone(),
-                    up_history: c.up_history.clone(),
-                    connection_count,
-                    primary_adapter_idx,
-                    primary_adapter_name,
-                    primary_adapter_kind,
-                    adapters_used,
-                    routes_used,
-                    direct_rate,
-                    proxy_rate,
-                    lan_rate,
-                    services,
-                    command_line,
-                    children,
-                    connections: conns,
-                    quota_status: None,
-                },
-            );
-        }
-
-        FlowSnapshotOut {
-            processes,
-            session_totals,
-            adapters: adapters_out,
-            is_metered: self.adapters.is_metered,
-            system_proxy_server: self.adapters.system_proxy_display.clone(),
-            has_tun_adapter: self.adapters.has_tun_adapter,
-            deltas: Vec::new(),
-            total_down_rate: self.last_total_down_rate,
-            total_up_rate: self.last_total_up_rate,
-            session_total_down: self.session_total_down,
-            session_total_up: self.session_total_up,
-            global_down_history: self.global_down_hist.iter().copied().collect(),
-            global_up_history: self.global_up_hist.iter().copied().collect(),
-        }
     }
 }
 
@@ -1275,241 +790,5 @@ fn push_capped(history: &mut Vec<u64>, val: u64, cap: usize) {
     if history.len() > cap {
         let excess = history.len() - cap;
         history.drain(0..excess);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::net::{IpAddr, Ipv4Addr};
-
-    fn sa(ip: [u8; 4], port: u16) -> SocketAddr {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::from(ip)), port)
-    }
-
-    #[test]
-    fn attributes_exact_and_udp_port_fallback() {
-        let mut ft = FlowTable::new();
-        let local = sa([192, 168, 1, 10], 54321);
-        let remote = sa([1, 1, 1, 1], 443);
-
-        ft.flows.insert(
-            FlowKey::new(6, local, remote),
-            FlowEntry {
-                pid: 42,
-                exe_path: "c:\\demo\\browser.exe".into(),
-                if_idx: 0,
-                tcp_state: TcpConnState::Established,
-                service_name: None,
-                domain: Some("cloudflare.com".into()),
-                proxy_protocol: false,
-                inspected_pkts: 1,
-                syn_qpc: None,
-                handshake_rtt_ms: Some(18),
-                last_out_seq: 0,
-                last_out_ack: 0,
-                last_in_seq: 0,
-                last_in_ack: 0,
-                is_loopback: false,
-                down_accum: 0,
-                up_accum: 0,
-                down_rate: 0,
-                up_rate: 0,
-                down_total: 0,
-                up_total: 0,
-                last_active_ts: Local::now().timestamp(),
-                ephemeral: false,
-            },
-        );
-        ft.port_owners.insert(
-            (17, false, 54321),
-            (42, "c:\\demo\\browser.exe".into()),
-        );
-
-        assert_eq!(
-            ft.lookup_owner(6, local, remote).map(|(_, e)| e),
-            Some("c:\\demo\\browser.exe".into())
-        );
-        assert_eq!(
-            ft.lookup_owner(6, remote, local).map(|(_, e)| e),
-            Some("c:\\demo\\browser.exe".into())
-        );
-        let other_remote = sa([8, 8, 8, 8], 443);
-        assert_eq!(
-            ft.lookup_owner(17, local, other_remote).map(|(_, e)| e),
-            Some("c:\\demo\\browser.exe".into())
-        );
-
-        ft.record_packet(
-            Some("c:\\demo\\browser.exe"),
-            42,
-            Some((6, local, remote)),
-            0,
-            1500,
-            300,
-            None,
-            None,
-        );
-        let snap = ft.snapshot(&HashMap::new());
-        assert_eq!(snap.total_down_rate, 1500);
-        assert_eq!(snap.total_up_rate, 300);
-        let proc_stats = snap.processes.get("c:\\demo\\browser.exe").unwrap();
-        assert_eq!(proc_stats.session_down, 1500);
-        assert_eq!(proc_stats.connections.len(), 1);
-        assert_eq!(proc_stats.connections[0].down_total, 1500);
-        assert_eq!(
-            proc_stats.connections[0].domain.as_deref(),
-            Some("cloudflare.com")
-        );
-        assert_eq!(proc_stats.connections[0].rtt_ms, Some(18));
-    }
-
-    #[test]
-    fn attributes_local_proxy_loopback_to_client_without_double_counting_hw() {
-        let mut ft = FlowTable::new();
-        ft.listeners.insert(
-            (6, 7890),
-            (999, "c:\\proxy\\mihomo.exe".into()),
-        );
-        let client = sa([127, 0, 0, 1], 55555);
-        let proxy = sa([127, 0, 0, 1], 7890);
-        ft.port_owners
-            .insert((6, false, 55555), (100, "c:\\apps\\chrome.exe".into()));
-
-        ft.record_loopback_packet(
-            6,
-            client,
-            proxy,
-            1200,
-            Some(PacketInspect {
-                domain: Some("github.com".into()),
-                is_proxy_protocol: true,
-            }),
-        );
-        ft.record_loopback_packet(6, proxy, client, 4800, None);
-
-        let snap = ft.snapshot(&HashMap::new());
-        let chrome = snap.processes.get("c:\\apps\\chrome.exe").unwrap();
-        assert_eq!(chrome.up_rate, 1200);
-        assert_eq!(chrome.down_rate, 4800);
-        assert_eq!(chrome.connections[0].route, TrafficRoute::LocalProxy);
-        assert_eq!(chrome.connections[0].domain.as_deref(), Some("github.com"));
-        assert_eq!(
-            chrome.connections[0].proxy_peer.as_deref(),
-            Some("mihomo.exe")
-        );
-    }
-
-    #[test]
-    fn deduplicates_tun_and_physical_adapter_in_global_total_rate() {
-        use super::super::adapters::AdapterRecord;
-
-        let mut ft = FlowTable::new();
-        let mut cat = AdapterCatalog::default();
-        cat.by_index.insert(
-            10,
-            AdapterRecord {
-                info: AdapterInfo {
-                    if_idx: 10,
-                    name: "WLAN".into(),
-                    description: "Intel Wi-Fi 6E".into(),
-                    kind: AdapterKind::Wifi,
-                    is_hardware: true,
-                    is_up: true,
-                    ..Default::default()
-                },
-                ipv4_addrs: vec![(Ipv4Addr::new(192, 168, 1, 50), 24)],
-                ipv6_addrs: Vec::new(),
-            },
-        );
-        cat.by_index.insert(
-            20,
-            AdapterRecord {
-                info: AdapterInfo {
-                    if_idx: 20,
-                    name: "Meta".into(),
-                    description: "Wintun Userspace Tunnel".into(),
-                    kind: AdapterKind::TunVpn,
-                    is_hardware: false,
-                    is_up: true,
-                    ..Default::default()
-                },
-                ipv4_addrs: vec![(Ipv4Addr::new(198, 18, 0, 1), 16)],
-                ipv6_addrs: Vec::new(),
-            },
-        );
-        ft.update_adapters(cat);
-
-        // Chrome 经 TUN 虚拟网卡收到 2000 B，mihomo 经物理 WLAN 网卡收到 2100 B（含隧道封装）
-        ft.record_packet(
-            Some("c:\\apps\\chrome.exe"),
-            100,
-            Some((6, sa([198, 18, 0, 1], 50000), sa([198, 18, 0, 5], 443))),
-            20,
-            2000,
-            200,
-            None,
-            None,
-        );
-        ft.record_packet(
-            Some("c:\\proxy\\mihomo.exe"),
-            200,
-            Some((6, sa([192, 168, 1, 50], 51000), sa([1, 2, 3, 4], 443))),
-            10,
-            2100,
-            220,
-            None,
-            None,
-        );
-
-        let snap = ft.snapshot(&HashMap::new());
-        // 全局总速率仅统计物理网卡 WLAN（2100 / 220），绝不双计为 4100 / 420
-        assert_eq!(snap.total_down_rate, 2100);
-        assert_eq!(snap.total_up_rate, 220);
-
-        let chrome = snap.processes.get("c:\\apps\\chrome.exe").unwrap();
-        assert_eq!(chrome.primary_adapter_name, "Meta");
-        assert_eq!(chrome.connections[0].route, TrafficRoute::TunProxy);
-
-        let mihomo = snap.processes.get("c:\\proxy\\mihomo.exe").unwrap();
-        assert_eq!(mihomo.primary_adapter_name, "WLAN");
-        assert_eq!(mihomo.connections[0].route, TrafficRoute::Direct);
-    }
-
-    #[test]
-    fn hidden_snapshot_skips_ui_detail_and_restore_preserves_totals() {
-        let mut ft = FlowTable::new();
-        let local = sa([192, 168, 1, 10], 55000);
-        let remote = sa([1, 1, 1, 1], 443);
-
-        ft.record_packet(
-            Some("c:\\apps\\browser.exe"),
-            100,
-            Some((6, local, remote)),
-            0,
-            4096,
-            512,
-            None,
-            None,
-        );
-
-        let hidden = ft.snapshot_with_detail(&HashMap::new(), false);
-        assert!(hidden.processes.is_empty(), "hidden snapshot should skip UI process tree");
-        assert_eq!(hidden.total_down_rate, 4096);
-        assert_eq!(hidden.total_up_rate, 512);
-        assert_eq!(hidden.deltas.len(), 1);
-        assert_eq!(
-            hidden.session_totals.get("c:\\apps\\browser.exe").copied(),
-            Some(4608)
-        );
-
-        let restored = ft.build_ui_view(&HashMap::new());
-        assert_eq!(restored.total_down_rate, 4096);
-        assert_eq!(restored.session_total_down, 4096);
-        assert_eq!(restored.global_down_history.last().copied(), Some(4096));
-        let proc_s = restored.processes.get("c:\\apps\\browser.exe").unwrap();
-        assert_eq!(proc_s.session_down, 4096);
-        assert_eq!(proc_s.session_up, 512);
-        assert_eq!(proc_s.connections.len(), 1);
     }
 }

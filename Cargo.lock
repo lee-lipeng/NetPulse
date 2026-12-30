@@ -2046,6 +2046,7 @@ dependencies = [
  "egui_extras",
  "embed-manifest",
  "rusqlite",
+ "semver",
  "serde",
  "serde_json",
  "tracing",
