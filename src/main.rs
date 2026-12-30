@@ -64,17 +64,12 @@ fn run() -> anyhow::Result<()> {
         height: icon::SIZE,
     };
 
-    let native_options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_decorations(false)
-            .with_inner_size([1180.0, 740.0])
-            .with_min_inner_size([960.0, 580.0])
-            .with_visible(!start_hidden)
-            .with_icon(app_icon)
-            .with_title("NetPulse"),
-        wgpu_options: wgpu_options(),
-        ..Default::default()
-    };
+    let mut native_options = ui::window_state::native_options(start_hidden);
+    native_options.viewport = native_options
+        .viewport
+        .with_icon(app_icon)
+        .with_title("NetPulse");
+    native_options.wgpu_options = wgpu_options();
 
     let result = eframe::run_native(
         "NetPulse",

@@ -14,6 +14,7 @@ pub mod settings_modal;
 mod tests;
 pub mod theme;
 pub mod window_chrome;
+pub(crate) mod window_state;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -36,6 +37,7 @@ use crate::ui::rule_modal::{RuleModalOutcome, RuleModalState};
 use crate::ui::settings_modal::{SettingsModal, UpdateUiAction};
 use crate::ui::theme::{Palette, apply_theme};
 use crate::ui::window_chrome::{apply_win11_rounded_corners_once, handle_window_resize_edges};
+use crate::ui::window_state::WindowState;
 use crate::updater::{self, UpdateController};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +62,7 @@ pub struct NetPulseApp {
 
     assets: AppAssets,
     rounded_corners_applied: bool,
+    window_state: WindowState,
 
     last_snapshot: Snapshot,
     snapshot_gen: u64,
@@ -147,6 +150,7 @@ impl NetPulseApp {
             last_tray_tooltip: String::new(),
             assets: AppAssets::default(),
             rounded_corners_applied: false,
+            window_state: WindowState::default(),
             last_snapshot: initial_snap,
             snapshot_gen: 0,
             history_gen: 0,
@@ -330,7 +334,13 @@ impl eframe::App for NetPulseApp {
             }
         }
 
-        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let minimized = ctx.input(|i| {
+            let viewport = i.viewport();
+            if !self.hidden_to_tray {
+                self.window_state.observe(viewport, i.pixels_per_point());
+            }
+            viewport.minimized.unwrap_or(false)
+        });
         if minimized
             && !self.was_minimized
             && self.settings.minimize_to_tray
@@ -348,6 +358,10 @@ impl eframe::App for NetPulseApp {
                 self.send_shutdown();
             }
         }
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.window_state.save(storage);
     }
 
     fn persist_egui_memory(&self) -> bool {
