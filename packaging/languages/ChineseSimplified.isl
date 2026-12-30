@@ -1,5 +1,4 @@
-﻿; *** Inno Setup 6 Chinese Simplified messages (fallback for Inno Setup < 6.5) ***
-; Based on official jrsoftware/issrc ChineseSimplified.isl (UTF-8 with BOM)
+﻿; Inno Setup 6 简体中文消息。与编译器 Default.isl 的消息键和参数对应。
 
 [LangOptions]
 LanguageName=简体中文
@@ -206,6 +205,24 @@ PrepareToInstallNeedsRestart=安装程序必须重启您的计算机。计算机
 WizardInstalling=正在安装
 InstallingLabel=安装程序正在安装 [name] 到您的计算机，请稍候。
 
+; 下载与解压
+DownloadingLabel2=正在下载文件...
+ButtonStopDownload=停止下载(&S)
+StopDownload=确定要停止下载吗？
+ErrorDownloadAborted=下载已中止
+ErrorDownloadFailed=下载失败：%1 %2
+ErrorDownloadSizeFailed=无法获取文件大小：%1 %2
+ErrorProgress=进度无效：当前 %1，总计 %2
+ErrorFileSize=文件大小不符：预期 %1，实际 %2
+ExtractingLabel=正在解压文件...
+ButtonStopExtraction=停止解压(&S)
+StopExtraction=确定要停止解压吗？
+ErrorExtractionAborted=解压已中止
+ErrorExtractionFailed=解压失败：%1
+ArchiveIncorrectPassword=密码错误
+ArchiveIsCorrupted=压缩包已损坏
+ArchiveUnsupportedFormat=不支持此压缩格式
+
 ; *** "Setup Completed" wizard page
 FinishedHeadingLabel=完成 [name] 安装向导
 FinishedLabelNoIcons=安装程序已在您的计算机中安装了 [name]。
@@ -239,6 +256,7 @@ RetryCancelCancel=取消
 ; *** Installation status messages
 StatusClosingApplications=正在关闭应用程序...
 StatusCreateDirs=正在创建目录...
+StatusDownloadFiles=正在下载文件...
 StatusExtractFiles=正在提取文件...
 StatusCreateIcons=正在创建快捷方式...
 StatusCreateIniEntries=正在创建 INI 条目...
@@ -268,6 +286,16 @@ ErrorIniEntry=在文件“%1”中创建 INI 条目时出错。
 FileAbortRetryIgnoreSkipNotRecommended=跳过此文件(&S)（不推荐）
 FileAbortRetryIgnoreIgnoreNotRecommended=忽略错误并继续(&I)（不推荐）
 SourceIsCorrupted=源文件已损坏。
+SourceVerificationFailed=源文件验证失败：%1
+VerificationSignatureDoesntExist=签名文件“%1”不存在
+VerificationSignatureInvalid=签名文件“%1”无效
+VerificationKeyNotFound=签名文件“%1”使用了未知密钥
+VerificationFileNameIncorrect=文件名不符
+VerificationFileTagIncorrect=文件标签不符
+VerificationFileSizeIncorrect=文件大小不符
+VerificationFileHashIncorrect=文件哈希值不符
+ErrorDownloading=下载文件时出错：
+ErrorExtracting=解压文件时出错：
 SourceDoesntExist=源文件“%1”不存在。
 ExistingFileReadOnly2=无法替换已存在的文件，它是只读的。
 ExistingFileReadOnlyRetry=移除只读属性并重试(&R)

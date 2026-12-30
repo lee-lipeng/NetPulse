@@ -48,6 +48,8 @@ Download NetPulse from [GitHub Releases](https://github.com/lee-lipeng/NetPulse/
 
 Compare the downloaded file's SHA-256 with `SHA256SUMS.txt` using `Get-FileHash -Algorithm SHA256 <path>`. For a rebuild with the same version, exit NetPulse via the tray and run the new installer manually. In-app notifications only appear for newer versions.
 
+The standalone installer follows the current Windows display language on both first install and reinstall. It supports Simplified Chinese and falls back to English. In-app updates use the current app language. The Chinese license page includes a translation followed by the original English license.
+
 ## Key Features
 
 - **Per-Process Monitoring & Route Attribution**

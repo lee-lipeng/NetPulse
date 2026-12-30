@@ -73,8 +73,11 @@ if (-not $compiler) {
         Sort-Object -Property FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
 }
 if (-not $compiler) { throw '未找到 Inno Setup 编译器 ISCC.exe' }
-& $compiler "/DMyAppVersion=$version" "/DMyRuntimeDir=$runtime" "/DMyRepository=$($package.repository)" "/O$output" (Join-Path $PSScriptRoot 'netpulse.iss')
+& (Join-Path $PSScriptRoot 'prepare-license.ps1') -RuntimeDirectory $runtime
+$compilerLog = & $compiler "/DMyAppVersion=$version" "/DMyRuntimeDir=$runtime" "/DMyRepository=$($package.repository)" "/O$output" (Join-Path $PSScriptRoot 'netpulse.iss')
+$compilerLog | Write-Host
 if ($LASTEXITCODE -ne 0) { throw "ISCC 编译失败，退出码 $LASTEXITCODE" }
+if ($compilerLog -match 'Will use the English message from Default\.isl') { throw '安装向导缺少翻译，已中止打包' }
 if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) { throw "缺少安装包 $setup" }
 if ($TestInstaller) {
     & (Join-Path $PSScriptRoot 'test-installer.ps1') -Setup $setup -Files $files

@@ -39,18 +39,15 @@ AppMutex=Global\NetPulseSingleInstanceMutex
 CloseApplications=yes
 CloseApplicationsFilter=netpulse.exe
 RestartApplications=no
-; 按用户 Windows 系统显示语言自动匹配安装向导语言，无需弹出语言选择框
+; 每次按当前 Windows 显示语言匹配。旧安装记录不能覆盖本次检测，应用内更新仍可显式指定 /LANG。
 LanguageDetectionMethod=uilanguage
+UsePreviousLanguage=no
 ShowLanguageDialog=no
 
 [Languages]
-; 英文作为非中文系统的默认回退；简体中文优先使用 Inno Setup 6.5+ 官方语言包，旧版编译器自动回退到仓库内嵌文件
+; 未匹配的语言回退到英文。固定使用已校验的资源，避免编译机语言包不同造成文案变化。
 Name: "english"; MessagesFile: "compiler:Default.isl"
-#if FileExists(AddBackslash(CompilerPath) + "Languages\ChineseSimplified.isl")
-Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
-#else
-Name: "chinesesimplified"; MessagesFile: "languages\ChineseSimplified.isl"
-#endif
+Name: "chinesesimplified"; MessagesFile: "languages\ChineseSimplified.isl"; LicenseFile: "{#MyRuntimeDir}\License.zh-CN.txt"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -69,3 +66,13 @@ Name: "{autodesktop}\NetPulse"; Filename: "{app}\netpulse.exe"; Tasks: desktopic
 
 [Run]
 Filename: "{app}\netpulse.exe"; Description: "{cm:LaunchProgram,NetPulse}"; Flags: nowait postinstall skipifsilent shellexec
+
+[Code]
+// 仅在启用安装日志时记录向导实际加载的语言与许可页文案，便于排查覆盖安装问题。
+procedure InitializeWizard;
+begin
+  Log('NetPulse wizard: ' + ActiveLanguage + ' | ' + SetupMessage(msgWizardLicense) +
+      ' | ' + SetupMessage(msgButtonNext) + ' | ' + WizardForm.LicenseAcceptedRadio.Caption);
+  if WizardForm.LicenseMemo.Lines.Count > 0 then
+    Log('NetPulse license: ' + WizardForm.LicenseMemo.Lines[0]);
+end;

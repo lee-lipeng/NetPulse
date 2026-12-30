@@ -38,4 +38,6 @@ cargo test --locked updater::installer::tests::verify_published_installer_withou
 
 CI 和发布工作流共用 [Windows 验证步骤](../.github/actions/verify-windows/action.yml)。在 Windows 托管运行器上执行格式、Clippy、测试、Release 构建和分发包检查，随后静默安装、同版本覆盖安装并卸载。安装期间不启动主程序。便携包和安装目录逐文件核对哈希。
 
+独立启动安装程序时按当前 Windows 显示语言匹配，忽略之前的安装语言。应用内升级通过 `/LANG` 传递当前界面语言。安装测试分别覆盖首次自动选择、显式中英文、上次语言与系统不一致时的自动选择。每轮核对向导日志、注册表安装语言和已安装文件。中文许可页的译文取自 `packaging/languages/License.zh-CN.txt`，打包时追加根目录 `LICENSE` 原文。
+
 发布标签必须等于 `v` 加 Cargo 的正式版本号。发布流程在上传前复查标签指向，在上传后校验每个附件的远端 SHA-256。替换既有版本时应先保存原附件和摘要，完成验证后再更新指定标签和对应附件。同版本用户需要手动安装。

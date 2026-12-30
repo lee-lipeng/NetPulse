@@ -19,10 +19,49 @@ function Invoke-InstallerTestProcess {
     if ($process.ExitCode -ne 0) { throw "$Executable 退出码 $($process.ExitCode)" }
 }
 
+function Assert-WizardLanguage {
+    param([string]$LogPath, [string]$Expected)
+    $log = [System.IO.File]::ReadAllText($LogPath)
+    $wizard = $log -split '\r?\n' | Where-Object { $_ -match 'NetPulse (wizard|license): ' }
+    $wizard | Write-Host
+    $text = if ($Expected -eq 'chinesesimplified') {
+        @('许可协议', '下一步', '我同意此协议', 'NetPulse license: MIT 许可证')
+    } else {
+        @('License Agreement', 'Next', 'I accept the agreement', 'NetPulse license: MIT License')
+    }
+    $captions = ($wizard -join [Environment]::NewLine).Replace('&', '')
+    foreach ($part in @("NetPulse wizard: $Expected |") + $text) {
+        if (-not $captions.Contains($part)) { throw "向导应显示 $Expected，未找到 $part" }
+    }
+}
+
+# 先自动检测首次安装，再显式切换两种语言，最后在上次语言与系统相反时无参数覆盖。
+$uiCulture = Get-UICulture
+$systemLanguage = if ($uiCulture.Name -eq 'zh-Hans' -or $uiCulture.Parent.Name -eq 'zh-Hans') {
+    'chinesesimplified'
+} else {
+    'english'
+}
+$opposite = if ($systemLanguage -eq 'english') { 'chinesesimplified' } else { 'english' }
+Write-Host "Windows UI $($uiCulture.Name)，默认语言 $systemLanguage"
 $silent = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
-foreach ($language in @('english', 'chinesesimplified')) {
-    $options = $silent + @('/SP-', '/NOICONS', "/LANG=$language", ('/DIR="{0}"' -f $installDir))
+$round = 0
+foreach ($language in @('auto', $systemLanguage, $opposite, 'auto')) {
+    $round++
+    $logPath = "$installDir-$round.log"
+    $options = $silent + @('/SP-', '/NOICONS', ('/DIR="{0}"' -f $installDir), ('/LOG="{0}"' -f $logPath))
+    $expectedLanguage = $systemLanguage
+    if ($language -ne 'auto') {
+        $options += "/LANG=$language"
+        $expectedLanguage = $language
+    }
     Invoke-InstallerTestProcess -Executable $Setup -Options $options
+    Assert-WizardLanguage -LogPath $logPath -Expected $expectedLanguage
+    $record = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' |
+        Where-Object { $_.PSObject.Properties['InstallLocation'] -and ([string]$_.InstallLocation).TrimEnd('\') -eq $installDir })
+    if ($record.Count -ne 1 -or $record[0].'Inno Setup: Language' -cne $expectedLanguage) {
+        throw "安装记录语言不匹配，期望 $expectedLanguage"
+    }
     foreach ($source in $Files) {
         $installed = Join-Path $installDir $source.Name
         $expected = (Get-FileHash -Algorithm SHA256 -LiteralPath $source.FullName).Hash
@@ -30,7 +69,7 @@ foreach ($language in @('english', 'chinesesimplified')) {
             throw "已安装文件不匹配 $installed"
         }
     }
-    Write-Host "安装验证通过 $language"
+    Write-Host "安装验证通过 $round $language -> $expectedLanguage"
 }
 
 $uninstaller = @(Get-ChildItem -LiteralPath $installDir -File -Filter 'unins*.exe')
