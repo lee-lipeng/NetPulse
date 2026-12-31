@@ -16,15 +16,12 @@ use crate::updater::UpdateState;
 impl NetPulseApp {
     pub(super) fn draw_titlebar(&mut self, ui: &mut egui::Ui) {
         let p = self.palette;
-        let frame = egui::Frame::NONE
-            .fill(p.bg_canvas)
-            .stroke(Stroke::NONE)
-            .inner_margin(egui::Margin {
-                left: 18,
-                right: 10,
-                top: 0,
-                bottom: 0,
-            });
+        let frame = egui::Frame::NONE.inner_margin(egui::Margin {
+            left: 18,
+            right: 10,
+            top: 0,
+            bottom: 0,
+        });
 
         egui::Panel::top("geist_titlebar")
             .exact_size(44.0)

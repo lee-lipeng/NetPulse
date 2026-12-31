@@ -78,6 +78,18 @@ impl FlowTable {
 
         let is_lb = local.ip().is_loopback() || remote.ip().is_loopback();
         let key = FlowKey::new(protocol, local, remote);
+        if protocol == IPPROTO_TCP
+            && let Some(mut entry) = self.claim_handshake(&key, pid, &exe_path)
+        {
+            entry.pid = pid;
+            entry.exe_path = exe_path;
+            entry.service_name = service_name;
+            if tcp_state != TcpConnState::Unknown {
+                entry.tcp_state = tcp_state;
+            }
+            self.flows.insert(key, entry);
+            return;
+        }
         if let Some(existing) = self.flows.get_mut(&key) {
             // TIME_WAIT 行可能没有 PID。保留原归属，但同一五元组交给新进程时
             // 必须丢弃前一条连接的域名、握手、服务和字节明细。
@@ -183,15 +195,31 @@ impl FlowTable {
         local: SocketAddr,
         remote: SocketAddr,
     ) -> Option<(u32, Arc<str>)> {
-        if let Some(entry) = self
-            .flows
-            .get(&FlowKey::new(protocol, local, remote))
-            .or_else(|| self.flows.get(&FlowKey::new(protocol, remote, local)))
-            && !entry.exe_path.is_empty()
+        self.packet_owner(FlowKey::new(protocol, local, remote), false)
+    }
+
+    pub(in crate::backend) fn packet_owner(
+        &self,
+        key: FlowKey,
+        opening: bool,
+    ) -> Option<(u32, Arc<str>)> {
+        if let Some(entry) = self.flows.get(&key).or_else(|| {
+            self.flows
+                .get(&FlowKey::new(key.protocol, key.remote, key.local))
+        }) && !entry.exe_path.is_empty()
         {
+            if !entry.active_owner() && (opening || self.handshakes.contains_key(&key)) {
+                return None;
+            }
             return Some((entry.pid, entry.exe_path.clone()));
         }
-        self.port_owners.get(&port_key(protocol, local)).cloned()
+        // 上一个进程关闭后，端口回退表要到下一次扫描才更新。新握手不能继承旧进程的规则和流量。
+        if opening || self.handshakes.contains_key(&key) {
+            return None;
+        }
+        self.port_owners
+            .get(&port_key(key.protocol, key.local))
+            .cloned()
     }
 
     pub fn known_pid_paths(&self) -> HashMap<u32, Option<Arc<str>>> {

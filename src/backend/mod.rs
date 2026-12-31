@@ -37,6 +37,9 @@ use crate::storage::db::TrafficDb;
 use crate::types::{CaptureMode, Command};
 use aggregator::Aggregator;
 
+/// 采样节拍同时限定握手归属的等待时间，避免未确认的计数长期滞留。
+const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+
 /// 跨后端线程共享状态（严守单锁纪律，避免死锁）。
 pub(crate) struct Shared {
     pub flows: Mutex<flows::FlowTable>,
@@ -106,7 +109,8 @@ impl Shared {
     pub fn wake_ui(&self) {
         let ctx = self.ui_ctx.lock().unwrap().clone();
         if let Some(ctx) = ctx {
-            ctx.request_repaint();
+            // 数据已在通道中，只需绘制一次。egui 对零延迟请求会额外安排一帧。
+            ctx.request_repaint_after(Duration::from_millis(1));
         }
     }
 }

@@ -231,7 +231,8 @@ fn handle_packet<'a>(
 
     let (owner, need_inspect) = if let Some((proto, local, remote)) = flow_tuple {
         let flows = shared.flows.lock().unwrap();
-        let owner = flows.lookup_owner(proto, local, remote);
+        let opening = outbound && tcp_meta.is_some_and(TcpPacketMeta::initial_syn);
+        let owner = flows.packet_owner(FlowKey::new(proto, local, remote), opening);
         let need =
             maybe_payload_inspect.is_some() && flows.should_inspect_flow(proto, local, remote);
         (owner, need)

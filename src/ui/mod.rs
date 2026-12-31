@@ -37,7 +37,7 @@ use crate::ui::rule_modal::{RuleModalOutcome, RuleModalState};
 use crate::ui::settings_modal::{SettingsModal, UpdateUiAction};
 use crate::ui::theme::{Palette, apply_theme};
 use crate::ui::window_chrome::{apply_win11_rounded_corners_once, handle_window_resize_edges};
-use crate::ui::window_state::WindowState;
+use crate::ui::window_state::WindowPlacement;
 use crate::updater::{self, UpdateController};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,7 +62,7 @@ pub struct NetPulseApp {
 
     assets: AppAssets,
     rounded_corners_applied: bool,
-    window_state: WindowState,
+    window_state: WindowPlacement,
 
     last_snapshot: Snapshot,
     snapshot_gen: u64,
@@ -150,7 +150,7 @@ impl NetPulseApp {
             last_tray_tooltip: String::new(),
             assets: AppAssets::default(),
             rounded_corners_applied: false,
-            window_state: WindowState::default(),
+            window_state: WindowPlacement::load(cc.storage),
             last_snapshot: initial_snap,
             snapshot_gen: 0,
             history_gen: 0,
@@ -192,6 +192,7 @@ impl NetPulseApp {
 
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
         if self.tray.is_some() {
+            self.window_state.suspend();
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.hidden_to_tray = true;
             let _ = self.cmd_tx.send(Command::SetUiVisible(false));
@@ -279,7 +280,7 @@ impl NetPulseApp {
 }
 
 impl eframe::App for NetPulseApp {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if self.settings_modal.poll_startup(&mut self.settings, false) {
             self.persist_settings();
         }
@@ -334,13 +335,10 @@ impl eframe::App for NetPulseApp {
             }
         }
 
-        let minimized = ctx.input(|i| {
-            let viewport = i.viewport();
-            if !self.hidden_to_tray {
-                self.window_state.observe(viewport, i.pixels_per_point());
-            }
-            viewport.minimized.unwrap_or(false)
-        });
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if !self.hidden_to_tray {
+            self.window_state.update(ctx, frame);
+        }
         if minimized
             && !self.was_minimized
             && self.settings.minimize_to_tray
@@ -368,6 +366,11 @@ impl eframe::App for NetPulseApp {
         false
     }
 
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        // 直接清成主题底色，避免软件渲染时再混合一层覆盖整个窗口的矩形。
+        self.palette.bg_canvas.to_normalized_gamma_f32()
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         apply_win11_rounded_corners_once(&mut self.rounded_corners_applied);
@@ -377,12 +380,8 @@ impl eframe::App for NetPulseApp {
         self.draw_status_banners(ui);
 
         let p = self.palette;
-        let central_frame = egui::Frame::NONE
-            .fill(p.bg_canvas)
-            .inner_margin(egui::Margin::ZERO);
-
         egui::CentralPanel::default()
-            .frame(central_frame)
+            .frame(egui::Frame::NONE)
             .show(ui, |ui| match self.active_tab {
                 ActiveTab::Monitor => {
                     if let Some(act) = show_monitor_view(

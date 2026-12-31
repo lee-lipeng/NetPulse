@@ -11,12 +11,11 @@ use crossbeam_channel::{Receiver, tick};
 
 use super::accounting::TrafficLedger;
 use super::events::Publishers;
-use super::{Shared, adapters, engine, estats, flows, quota, sockets};
+use super::{SAMPLE_INTERVAL, Shared, adapters, engine, estats, flows, quota, sockets};
 use crate::i18n::Tr;
 use crate::storage::db::TrafficDb;
 use crate::types::{AppRule, CaptureMode, Command, HistoryRange, QuotaStatus, Snapshot};
 
-const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const SOCKET_INTERVAL: Duration = Duration::from_secs(2);
 const ADAPTER_INTERVAL: Duration = Duration::from_secs(5);
 const FLUSH_INTERVAL: Duration = Duration::from_secs(15);
@@ -277,7 +276,8 @@ impl Aggregator {
     }
 
     fn query_history(&mut self, range: HistoryRange) {
-        self.checkpoint(false);
+        let deltas = self.shared.flows.lock().unwrap().ready_history_deltas();
+        self.account(deltas);
         if let Err(err) = self.ledger.flush(&mut self.db) {
             self.report_error(Tr::FlushFailed, err);
             return;
@@ -479,6 +479,30 @@ mod tests {
             None,
             None,
         );
+    }
+
+    #[test]
+    fn snapshot_wakes_an_idle_ui_without_a_second_repaint() {
+        use eframe::egui;
+
+        let (mut runtime, events) = fixture();
+        let ctx = egui::Context::default();
+        let frame = || {
+            let mut output = ctx.run_ui(Default::default(), |_| {});
+            // 无 GPU 的测试只检查调度，不上传字体纹理。
+            output.textures_delta.clear();
+            output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        };
+        for _ in 0..3 {
+            let _ = frame();
+        }
+        *runtime.shared.ui_ctx.lock().unwrap() = Some(ctx.clone());
+        for _ in 0..3 {
+            runtime.sample();
+            assert!(events.snapshots.try_recv().is_ok());
+            assert!(ctx.has_requested_repaint());
+            assert_eq!(frame(), Duration::MAX);
+        }
     }
 
     #[test]

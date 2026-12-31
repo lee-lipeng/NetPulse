@@ -1,5 +1,6 @@
 //! 5 元组流表、端口归属回退表、网卡/代理路由归因、进程级流量计数与单连接深度诊断追踪。
 
+mod handshake;
 mod ownership;
 mod view;
 
@@ -53,6 +54,12 @@ pub struct TcpPacketMeta {
     pub timestamp_qpc: i64,
 }
 
+impl TcpPacketMeta {
+    pub(super) fn initial_syn(self) -> bool {
+        self.flags & (TCP_FLAG_SYN | TCP_FLAG_ACK) == TCP_FLAG_SYN
+    }
+}
+
 /// 构造 TCP RST 包所需的最后观测序列号上下文。
 #[derive(Clone, Copy, Debug)]
 pub struct TcpResetContext {
@@ -90,6 +97,16 @@ struct FlowEntry {
     last_active_ts: i64,
     /// true 表示由数据包回退动态创建的临时 UDP/连接条目，无活动超过超时即自动清理。
     ephemeral: bool,
+}
+
+impl FlowEntry {
+    fn active_owner(&self) -> bool {
+        !self.ephemeral
+            && !matches!(
+                self.tcp_state,
+                TcpConnState::Closed | TcpConnState::TimeWait | TcpConnState::DeleteTcb
+            )
+    }
 }
 
 /// 单个子进程（PID）的局部流量计数器。
@@ -171,6 +188,7 @@ const TCP_FLAG_ACK: u8 = 0x10;
 /// 共享流表与流量计量核心。
 pub struct FlowTable {
     flows: HashMap<FlowKey, FlowEntry>,
+    handshakes: HashMap<FlowKey, handshake::PendingHandshake>,
     /// `(protocol, is_ipv6, local_port) -> (pid, exe_path)` 端口回退映射。
     port_owners: HashMap<PortKey, (u32, Arc<str>)>,
     /// 自上次内核表全量刷新以来由 FLOW 事件学习到的新端口归属。
@@ -209,6 +227,7 @@ impl FlowTable {
         global_up_hist.resize(GLOBAL_HISTORY_LEN, 0);
         Self {
             flows: HashMap::new(),
+            handshakes: HashMap::new(),
             port_owners: HashMap::new(),
             recent_port_owners: HashMap::new(),
             listeners: HashMap::new(),
@@ -343,25 +362,39 @@ impl FlowTable {
             acc.1 = acc.1.saturating_add(up);
         }
 
-        let target_exe = match exe_path {
-            Some(p) if !p.is_empty() => p,
-            _ => UNKNOWN_EXE,
-        };
-        let c = match self.counters.get_mut(target_exe) {
-            Some(counter) => counter,
-            None => self.counters.entry(Arc::from(target_exe)).or_default(),
-        };
-        if pid != 0 {
-            c.pid = pid;
-            let pc = c.pid_counters.entry(pid).or_default();
-            pc.down_accum = pc.down_accum.saturating_add(down);
-            pc.up_accum = pc.up_accum.saturating_add(up);
-        }
-        c.down_accum = c.down_accum.saturating_add(down);
-        c.up_accum = c.up_accum.saturating_add(up);
-
         let outbound = up > 0;
         let qpc_freq = self.qpc_freq;
+        let target_exe = exe_path.filter(|p| !p.is_empty()).unwrap_or(UNKNOWN_EXE);
+        let mut resolved = None;
+        if matches!(target_exe, SYSTEM_EXE | UNKNOWN_EXE)
+            && let Some((IPPROTO_TCP, local, remote)) = flow_tuple
+            && let Some(meta) = tcp_meta
+        {
+            let key = FlowKey::new(IPPROTO_TCP, local, remote);
+            // 查询归属和成功放行之间，FLOW 线程可能已经补齐了精确归属。
+            resolved = self.confirmed_owner(&key);
+            if resolved.is_none()
+                && let Some(pending) = self.pending_handshake(key, meta, outbound)
+            {
+                pending.remember_fallback(target_exe, pid, down, up);
+                update_flow_packet_state(
+                    &mut pending.entry,
+                    if_idx,
+                    down,
+                    up,
+                    outbound,
+                    tcp_meta,
+                    inspect,
+                    Utc::now().timestamp(),
+                    qpc_freq,
+                );
+                return;
+            }
+        }
+        let (pid, target_exe) = resolved
+            .as_ref()
+            .map_or((pid, target_exe), |(id, path)| (*id, path.as_ref()));
+        self.credit_process(target_exe, pid, down, up);
 
         // 同时累计到对应 5 元组连接明细
         if let Some((proto, local, remote)) = flow_tuple {
@@ -401,6 +434,21 @@ impl FlowTable {
                 self.flows.insert(k1, entry);
             }
         }
+    }
+
+    fn credit_process(&mut self, exe: &str, pid: u32, down: u64, up: u64) {
+        let c = match self.counters.get_mut(exe) {
+            Some(counter) => counter,
+            None => self.counters.entry(Arc::from(exe)).or_default(),
+        };
+        if pid != 0 {
+            c.pid = pid;
+            let pc = c.pid_counters.entry(pid).or_default();
+            pc.down_accum = pc.down_accum.saturating_add(down);
+            pc.up_accum = pc.up_accum.saturating_add(up);
+        }
+        c.down_accum = c.down_accum.saturating_add(down);
+        c.up_accum = c.up_accum.saturating_add(up);
     }
 
     /// 处理只读 `loopback` Sniff 旁路捕获的数据包（用于精确识别本地 HTTP/SOCKS5 代理流量与真实域名）。
@@ -494,20 +542,18 @@ impl FlowTable {
 
         // 仅将确认为本地代理的回环流量计入发起端进程，普通本机 IPC 不污染进程网速
         if route == TrafficRoute::LocalProxy {
-            let c = self.counters.entry(client_exe).or_default();
-            if client_pid != 0 {
-                c.pid = client_pid;
-                let pc = c.pid_counters.entry(client_pid).or_default();
-                pc.down_accum = pc.down_accum.saturating_add(down);
-                pc.up_accum = pc.up_accum.saturating_add(up);
-            }
-            c.down_accum = c.down_accum.saturating_add(down);
-            c.up_accum = c.up_accum.saturating_add(up);
+            self.credit_process(&client_exe, client_pid, down, up);
         }
     }
 
-    /// 只结算尚未进入历史的字节，不推进速率或波形。
+    /// 退出、清空或重置时必须结清所有字节，不能带入下一段历史。
     pub fn take_history_deltas(&mut self) -> Vec<(String, String, u64, u64)> {
+        self.flush_handshakes(true);
+        self.ready_history_deltas()
+    }
+
+    /// 普通查询只读取已确认的增量，不提前给握手定归属，也不推进速率或波形。
+    pub(super) fn ready_history_deltas(&mut self) -> Vec<(String, String, u64, u64)> {
         self.counters
             .iter_mut()
             .filter_map(|(exe, c)| c.take_delta(exe))
@@ -576,6 +622,7 @@ impl FlowTable {
         detailed: bool,
         elapsed: Duration,
     ) -> FlowSnapshotOut {
+        self.flush_handshakes(false);
         let scale = if elapsed.is_zero() {
             1.0
         } else {
@@ -738,7 +785,7 @@ fn update_flow_packet_state(
         if outbound {
             entry.last_out_seq = meta.seq;
             entry.last_out_ack = meta.ack;
-            if (meta.flags & (TCP_FLAG_SYN | TCP_FLAG_ACK)) == TCP_FLAG_SYN {
+            if meta.initial_syn() {
                 entry.syn_qpc = Some(meta.timestamp_qpc);
                 if entry.tcp_state == TcpConnState::Unknown {
                     entry.tcp_state = TcpConnState::SynSent;
