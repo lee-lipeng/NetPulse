@@ -1,6 +1,6 @@
 [package]
 name = "netpulse"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.95"
 description = "轻量原生 Windows 进程级实时网络监控、路由诊断、历史流量分析与单程序限速工具"
@@ -47,6 +47,7 @@ windows = { version = "0.62.2", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Time",
+    "Win32_UI_HiDpi",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

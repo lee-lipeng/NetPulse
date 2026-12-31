@@ -10,8 +10,9 @@ $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not $IsWindows) {
     throw '安装测试限 GitHub 托管的 Windows 运行器'
 }
-$installDir = Join-Path $env:RUNNER_TEMP ("netpulse-test-" + [Guid]::NewGuid().ToString('N'))
+$installDir = Join-Path $env:RUNNER_TEMP ("NetPulse test " + [Guid]::NewGuid().ToString('N'))
 if (Test-Path -LiteralPath $installDir) { throw "测试路径已存在 $installDir" }
+$driver = Join-Path $installDir 'WinDivert64.sys'
 
 function Invoke-InstallerTestProcess {
     param([string]$Executable, [string[]]$Options)
@@ -45,17 +46,43 @@ $systemLanguage = if ($uiCulture.Name -eq 'zh-Hans' -or $uiCulture.Parent.Name -
 $opposite = if ($systemLanguage -eq 'english') { 'chinesesimplified' } else { 'english' }
 Write-Host "Windows UI $($uiCulture.Name)，默认语言 $systemLanguage"
 $silent = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
+$cases = @(
+    @{ Language = 'auto'; Driver = 'Missing' }
+    @{ Language = $systemLanguage; Driver = 'Locked' }
+    @{ Language = $opposite; Driver = 'Different' }
+    @{ Language = 'auto'; Driver = 'Identical' }
+)
 $round = 0
-foreach ($language in @('auto', $systemLanguage, $opposite, 'auto')) {
+foreach ($case in $cases) {
     $round++
+    $language = $case.Language
     $logPath = "$installDir-$round.log"
-    $options = $silent + @('/SP-', '/NOICONS', ('/DIR="{0}"' -f $installDir), ('/LOG="{0}"' -f $logPath))
+    $options = $silent + @('/SP-', '/NOICONS', ('/LOG="{0}"' -f $logPath))
+    if ($case.Driver -eq 'Missing') {
+        # 后续覆盖安装必须自动找到原来的自定义目录。
+        $options += '/DIR="{0}"' -f $installDir
+    }
     $expectedLanguage = $systemLanguage
     if ($language -ne 'auto') {
         $options += "/LANG=$language"
         $expectedLanguage = $language
     }
-    Invoke-InstallerTestProcess -Executable $Setup -Options $options
+    # 用只读文件句柄模拟驱动占用，再验证内容不同的文件能被替换。全程不加载驱动。
+    $heldDriver = $null
+    try {
+        if ($case.Driver -eq 'Locked') {
+            $heldDriver = [IO.File]::Open($driver, 'Open', 'Read', 'Read')
+        } elseif ($case.Driver -eq 'Different') {
+            [IO.File]::WriteAllText($driver, 'NetPulse installer test')
+        }
+        Invoke-InstallerTestProcess -Executable $Setup -Options $options
+    } finally {
+        if ($heldDriver) { $heldDriver.Dispose() }
+    }
+    $retained = [IO.File]::ReadAllText($logPath).Contains('NetPulse: identical driver retained')
+    if ($retained -ne ($case.Driver -in 'Locked', 'Identical')) {
+        throw "驱动复用结果不符合预期 $($case.Driver)"
+    }
     Assert-WizardLanguage -LogPath $logPath -Expected $expectedLanguage
     $record = @(Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*' |
         Where-Object { $_.PSObject.Properties['InstallLocation'] -and ([string]$_.InstallLocation).TrimEnd('\') -eq $installDir })
@@ -69,7 +96,7 @@ foreach ($language in @('auto', $systemLanguage, $opposite, 'auto')) {
             throw "已安装文件不匹配 $installed"
         }
     }
-    Write-Host "安装验证通过 $round $language -> $expectedLanguage"
+    Write-Host "安装验证通过 $round $language -> $expectedLanguage, driver=$($case.Driver)"
 }
 
 $uninstaller = @(Get-ChildItem -LiteralPath $installDir -File -Filter 'unins*.exe')
